@@ -54,13 +54,14 @@ def resample_leg_cmd(
     env_ids,
     period: float = 1.2,
     lateral_offset: float = 0.3,
+    switch_offset: float = 0.0,
     ball_cfg=SceneEntityCfg("ball"),
     robot_cfg=SceneEntityCfg("robot"),
 ):
     """Stage 1.2: sample once at each full swing-plus-pause boundary."""
     env_ids = _stage1_env_ids(env, env_ids)
     t = env.episode_length_buf[env_ids].float() * env.step_dt
-    cycle = torch.floor(t / period + 1e-6).long()
+    cycle = torch.floor((t + switch_offset)/ period + 1e-6).long()
     changed = cycle > env.leg_cycle_index[env_ids]
     changed_ids = env_ids[changed]
     if len(changed_ids) == 0:
@@ -89,6 +90,69 @@ def resample_leg_cmd(
     ball_vel[:, :2] = 0.0
     ball.write_root_pose_to_sim(torch.cat([ball_pos, ball_quat], dim=-1), env_ids=changed_ids)
     ball.write_root_velocity_to_sim(ball_vel, env_ids=changed_ids)
+
+
+def ball_superposition(
+    env,
+    env_ids,
+    ball_cfg=SceneEntityCfg("ball"),
+    robot_cfg=SceneEntityCfg("robot"),
+    left_sensor_cfg=SceneEntityCfg("left_ankle_ball_contact"),
+    right_sensor_cfg=SceneEntityCfg("right_ankle_ball_contact"),
+    contact_threshold: float = 0.1,
+):
+    """Stages 2.1-3.1: sample a ball side once at a scored flight's apex."""
+    env_ids = _stage1_env_ids(env, env_ids)
+    if len(env_ids) == 0:
+        return
+    ball: RigidObject = env.scene[ball_cfg.name]
+    robot: Articulation = env.scene[robot_cfg.name]
+    vz = ball.data.root_lin_vel_w[env_ids, 2]
+    if not hasattr(env, "superposition_prev_vel_z"):
+        env.superposition_prev_vel_z = torch.zeros(env.num_envs, device=env.device)
+        env.superposition_prev_contact_count = torch.zeros(env.num_envs, device=env.device)
+        env.superposition_armed = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+    count = getattr(env, "contact_count", None)
+    if count is not None:
+        new_kick = count[env_ids] > env.superposition_prev_contact_count[env_ids]
+        env.superposition_armed[env_ids] |= new_kick
+        env.superposition_prev_contact_count[env_ids] = count[env_ids]
+
+    at_apex = (env.superposition_prev_vel_z[env_ids] > 0.0) & (vz <= 0.0)
+    env.superposition_prev_vel_z[env_ids] = vz
+    touching = torch.zeros(len(env_ids), dtype=torch.bool, device=env.device)
+    for cfg in (left_sensor_cfg, right_sensor_cfg):
+        # Current filtered forces, rather than old contacts retained in history.
+        force = env.scene[cfg.name].data.force_matrix_w[env_ids]
+        touching |= force.norm(dim=-1).reshape(len(env_ids), -1).sum(dim=-1) > contact_threshold
+    fire = (
+        at_apex & env.superposition_armed[env_ids] & ~touching
+        & (env.episode_length_buf[env_ids] > 0)
+    )
+    # Consume the flight even if contact prevented teleportation at its apex.
+    env.superposition_armed[env_ids] &= ~at_apex
+    selected = env_ids[fire]
+    env.extras.setdefault("log", {})["debug/superposition_count"] = fire.float().sum().item()
+    if len(selected) == 0:
+        return
+
+    pos = ball.data.root_pos_w[selected].clone()
+    quat = ball.data.root_quat_w[selected].clone()
+    robot_pos = robot.data.root_pos_w[selected]
+    heading = math_utils.yaw_quat(robot.data.root_quat_w[selected])
+    local = math_utils.quat_apply_inverse(heading, pos - robot_pos)
+    rl = torch.randint(0, 2, (len(selected),), device=env.device)
+    magnitude = env.ball_lateral_offset[selected].abs()
+    _set_leg_and_ball_side(env, selected, rl, magnitude)
+    local[:, 1] = -env.ball_lateral_offset[selected]
+    shifted = robot_pos + math_utils.quat_apply(heading, local)
+    pos[:, :2] = shifted[:, :2]
+    vel = torch.cat([
+        ball.data.root_lin_vel_w[selected], ball.data.root_ang_vel_w[selected]
+    ], dim=-1).clone()
+    env.ball_anchor_xy[selected] = pos[:, :2]
+    ball.write_root_pose_to_sim(torch.cat([pos, quat], dim=-1), env_ids=selected)
+    ball.write_root_velocity_to_sim(vel, env_ids=selected)
 
 
 def reset_ball_state(
@@ -140,6 +204,15 @@ def reset_ball_state(
         env.last_contact_foot[env_ids] = 0.0
     if hasattr(env, "contact_count"):
         env.contact_count[env_ids] = 0.0
+    if hasattr(env, "prev_contact_count"):
+        env.prev_contact_count[env_ids] = 0.0
+    for name in ("left_kick_count", "right_kick_count", "correct_leg_kick_count", "single_foot_kick_count"):
+        if hasattr(env, name):
+            getattr(env, name)[env_ids] = 0.0
+    if hasattr(env, "superposition_prev_vel_z"):
+        env.superposition_prev_vel_z[env_ids] = 0.0
+        env.superposition_prev_contact_count[env_ids] = 0.0
+        env.superposition_armed[env_ids] = False
     if hasattr(env, "prev_kick_foot"):
         env.prev_kick_foot[env_ids] = -1
     if hasattr(env, "ball_ground_since"):

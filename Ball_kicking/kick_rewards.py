@@ -122,8 +122,9 @@ def foot_swing_knee_extend(
         preserve_order=True,
     ),
     ankle_height_at_rest: float = 0.035,
+    lateral_tolerance: float = 0.025,
 ) -> torch.Tensor:
-    """Track the swing in hip-relative X and ground-relative Z."""
+    """Track hip-relative X and Y and ground-relative Z throughout the swing cycle."""
     robot: Articulation = env.scene[asset_cfg.name]
     t = env.episode_length_buf.float() * env.step_dt
     t_cycle = torch.remainder(t, period)
@@ -142,19 +143,28 @@ def foot_swing_knee_extend(
     )
 
     body_pos_w = robot.data.body_pos_w[:, asset_cfg.body_ids, :]
-    idx = torch.arange(env.num_envs, device=env.device)
-    hip_ids = 2 * env.leg_cmd
-    hip_pos_w = body_pos_w[idx, hip_ids, :]
-    ankle_pos_w = body_pos_w[idx, hip_ids + 1, :]
-
-    rel_w = ankle_pos_w - hip_pos_w
+    rel_w = body_pos_w[:, 1::2, :] - body_pos_w[:, ::2, :]
     yaw_quat = math_utils.yaw_quat(robot.data.root_quat_w)
-    rel_b = math_utils.quat_apply_inverse(yaw_quat, rel_w)
-    ankle_height = ankle_pos_w[:, 2] - env.scene.env_origins[:, 2]
+    leg_yaw = yaw_quat[:, None, :].expand(-1, rel_w.shape[1], -1)
+    ankle_from_hip = math_utils.quat_apply_inverse(leg_yaw.reshape(-1, 4), rel_w.reshape(-1, 3)).reshape_as(rel_w)
+    lateral_positions = ankle_from_hip[:, :, 1]
+    if not hasattr(env, "swing_start_y"):
+        env.swing_start_y = lateral_positions.clone()
+    else:
+        starting = env.episode_length_buf <= 1
+        env.swing_start_y = torch.where(starting[:, None], lateral_positions, env.swing_start_y)
 
-    err = (
-        torch.square(rel_b[:, 0] - x_target)
-        + torch.square(ankle_height - z_target)
+    idx = torch.arange(env.num_envs, device=env.device)
+    rel_b = ankle_from_hip[idx, env.leg_cmd]
+    ankle_height = body_pos_w[idx, 2 * env.leg_cmd + 1, 2] - env.scene.env_origins[:, 2]
+
+    y_target = env.swing_start_y[idx, env.leg_cmd]
+    y_deviation = (rel_b[:, 1] - y_target).abs()
+    y_excess = (y_deviation - lateral_tolerance).clamp_min(0.0)
+    normalized_error = (
+        ((rel_b[:, 0] - x_target) / std).square()
+        + (y_excess / lateral_tolerance).square()
+        + ((ankle_height - z_target) / std).square()
     )
 
     if not hasattr(env, "max_swing_x_actual"):
@@ -195,6 +205,8 @@ def foot_swing_knee_extend(
     log["debug/swing_z_target"] = z_target.mean().item()
     log["debug/swing_z_actual"] = ankle_height.mean().item()
     log["debug/swing_y_actual"] = rel_b[:, 1].mean().item()
+    log["debug/swing_y_abs_error"] = y_deviation.mean().item()
+    log["debug/swing_y_outside_tolerance_fraction"] = (y_deviation > lateral_tolerance).float().mean().item()
     log["debug/swing_x_actual_mean_max"] = env.max_swing_x_actual.mean().item()
     log["debug/swing_y_actual_mean_max"] = env.max_swing_y_actual.mean().item()
     log["debug/swing_z_actual_mean_max"] = env.max_swing_z_actual.mean().item()
@@ -202,7 +214,7 @@ def foot_swing_knee_extend(
         env.max_swing_theta.mean().item()
     )
 
-    return torch.exp(-err / std**2)
+    return torch.exp(-normalized_error)
 
 
 # Juggling
@@ -266,6 +278,17 @@ def ball_foot_contact_reward(
         env.contact_count = torch.zeros(env.num_envs, device=env.device)
     env.contact_count += scored.float()
 
+    for name in ("left_kick_count", "right_kick_count", "correct_leg_kick_count", "single_foot_kick_count"):
+        if not hasattr(env, name):
+            setattr(env, name, torch.zeros(env.num_envs, device=env.device))
+    single_scored = scored & (left_contact ^ right_contact)
+    env.left_kick_count += (single_scored & left_contact).float()
+    env.right_kick_count += (single_scored & right_contact).float()
+    env.single_foot_kick_count += single_scored.float()
+    if hasattr(env, "leg_cmd"):
+        correct_leg = torch.where(env.leg_cmd == 0, left_contact, right_contact)
+        env.correct_leg_kick_count += (single_scored & correct_leg).float()
+
     log = env.extras.setdefault("log", {})
     peak = torch.maximum(left_force, right_force)
     contacting = peak > 0.5
@@ -275,7 +298,9 @@ def ball_foot_contact_reward(
     )
     log["debug/new_ball_contacts"] = new_contact.float().sum().item()
     log["debug/scored_kicks"] = scored.float().sum().item()
-
+    log["debug/left_kick_count"] = env.left_kick_count.mean().item()
+    log["debug/right_kick_count"] = env.right_kick_count.mean().item()
+    log["debug/correct_leg_kick_fraction"] = (env.correct_leg_kick_count.sum() / env.single_foot_kick_count.sum().clamp(min=1.0)).item()
     robot: Articulation = env.scene[robot_cfg.name]
     ids = robot_cfg.body_ids
     ankle_pos_w = robot.data.body_pos_w[:, ids, :]  # (N, 2, 3)  [left, right]

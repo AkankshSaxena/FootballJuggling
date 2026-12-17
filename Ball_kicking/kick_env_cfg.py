@@ -22,13 +22,6 @@ from unitree_rl_lab.tasks.locomotion.mdp import (
     kick_terminations,
 )
 
-SWING_THETA_MAX_DEG = 45.0
-SWING_TIME = 0.8
-SWING_PERIOD = 1.2
-STAGE_1_RESAMPLE_LEG = True  # False: 1.1; True: 1.2
-STAGE_1_LATERAL_OFFSET = 0.3
-
-
 @configclass
 class G1JuggleSceneCfg(InteractiveSceneCfg):
     """Scene: robot, ball, ground, contact sensors."""
@@ -69,8 +62,8 @@ class G1JuggleSceneCfg(InteractiveSceneCfg):
                 restitution=0.8,
             ),
         ),
-        init_state=RigidObjectCfg.InitialStateCfg(pos=(0.0, 0.0, 3.0)),   #s1
-        # init_state=RigidObjectCfg.InitialStateCfg(pos=(0.65, -0.085, 0.25)),  # s2
+        # init_state=RigidObjectCfg.InitialStateCfg(pos=(0.0, 0.0, 3.0)),   #s1
+        init_state=RigidObjectCfg.InitialStateCfg(pos=(0.37, -0.085, 0.22)),  # s2
         # init_state=RigidObjectCfg.InitialStateCfg(pos=(0.55, -0.085, 2.0)),  # s3
     )
 
@@ -213,9 +206,9 @@ class G1JuggleObservationsCfg:
         swing_phase = ObsTerm(
             func=kick_observations.swing_phase,
             params={
-                "theta_max_deg": SWING_THETA_MAX_DEG,
-                "swing_time": SWING_TIME,
-                "period": SWING_PERIOD,
+                "theta_max_deg": 45,
+                "swing_time": 0.8,
+                "period": 1.2,
             },
         )
         last_contact_foot = ObsTerm(func=kick_observations.last_contact_foot)
@@ -254,25 +247,18 @@ class G1JuggleEventCfg:
     reset_leg_cmd = EventTerm(
         func=kick_events.reset_leg_cmd,
         mode="reset",
-        params={"lateral_offset": STAGE_1_LATERAL_OFFSET},
+        params={"lateral_offset": 0.085},
     )
 
     reset_ball = EventTerm(
         func=kick_events.reset_ball_state,
         mode="reset",
         params={
-            "distance_offset": 0.0,  #0.55,
-            "lateral_offset": 0.0,   #0.085,
-            "height_offset": 3.0,  # s3+, #0.25 s2, #3 s1
+            "distance_offset": 0.37, #0.37
+            "lateral_offset": 0.085,   #0.085,
+            "height_offset": 0.22,  # s3+, #0.22 s2, #3 s1
         },
     )
-
-    resample_leg_cmd = EventTerm(
-        func=kick_events.resample_leg_cmd,
-        mode="interval",
-        interval_range_s=(0.0, 0.0),
-        params={"period": SWING_PERIOD, "lateral_offset": STAGE_1_LATERAL_OFFSET},
-    ) if STAGE_1_RESAMPLE_LEG else None
 
     constrain_ball = EventTerm(
         func=kick_events.constrain_ball_to_z_axis,
@@ -281,12 +267,33 @@ class G1JuggleEventCfg:
         params={
             "ball_cfg": SceneEntityCfg("ball"),
             "robot_cfg": SceneEntityCfg("robot"),
-            "min_height": 3.0,  # 0.0 s3,  # 0.25 s2, # 3.0 s1
+            "min_height": 0.22,  # 0.0 s3,  # 0.22 s2, # 3.0 s1
             "follow_robot": True,
             "pin_x": True,
             "pin_y": True,
         },
     )
+
+    # For stage 1, 2.1
+    resample_leg_cmd = EventTerm(
+        func=kick_events.resample_leg_cmd,
+        mode="interval",
+        interval_range_s=(0.0, 0.0),
+        params={"period": 1.2, "lateral_offset": 0.085, "switch_offset": 0.4},
+    ) 
+
+    # For stage 2.2, 2.3
+    # ball_superposition = EventTerm(
+    #     func=kick_events.ball_superposition,
+    #     mode="interval",
+    #     interval_range_s=(0.0, 0.0),
+    #     params={
+    #         "ball_cfg": SceneEntityCfg("ball"),
+    #         "robot_cfg": SceneEntityCfg("robot"),
+    #         "left_sensor_cfg": SceneEntityCfg("left_ankle_ball_contact"),
+    #         "right_sensor_cfg": SceneEntityCfg("right_ankle_ball_contact"),
+    #     },
+    # )
 
     # ball_gravity = EventTerm(
     #     func=kick_events.ball_gravity_scale,
@@ -363,7 +370,7 @@ class G1JuggleRewardsCfg:
     )
     foot_swing_knee_extend = RewTerm(
         func=kick_rewards.foot_swing_knee_extend,
-        weight= 4.0,   #0.0,  # s2.2+, #1.0 s2.1, #4 s1
+        weight= 1.0,   #0.0,  # s2.2+, #1.0 s2.1, #4 s1
         params={
             "asset_cfg": SceneEntityCfg(
                 "robot",
@@ -380,9 +387,9 @@ class G1JuggleRewardsCfg:
             ),
             "h": 0.6493,
             "h_prime": 0.6561,
-            "theta_max_deg": SWING_THETA_MAX_DEG,
-            "swing_time": SWING_TIME,
-            "period": SWING_PERIOD,
+            "theta_max_deg": 45,
+            "swing_time": 0.8,
+            "period": 1.2,
             "std": 0.15,
         },
     )
@@ -390,12 +397,12 @@ class G1JuggleRewardsCfg:
     # Juggling
     ball_foot_contact = RewTerm(
         func=kick_rewards.ball_foot_contact_reward,
-        weight= 0.0,   #120.0,  # s2.3+, #80.0 s2.2, #40 s2.1, #0.0 s1,
+        weight= 40.0,   #120.0,  # s2.3+, #80.0 s2.2, #40 s2.1, #0.0 s1,
         params={
             "left_sensor_cfg": SceneEntityCfg("left_ankle_ball_contact"),
             "right_sensor_cfg": SceneEntityCfg("right_ankle_ball_contact"),
-            "min_peak_force": 75,  # s2.3+, # 100 s2.2_new, # 10.0 s2.1,
-            "min_ball_vel_z": 3.0,  # s2.3+,# 4 s2.2_new, # 0.5 s2.1,
+            "min_peak_force": 10.0,  # s2.3+, # 100 s2.2_new, # 10.0 s2.1,
+            "min_ball_vel_z": 0.5,  # s2.3+,# 4 s2.2_new, # 0.5 s2.1,
             "min_kick_interval_s": 0.8,  # s2.3+, # 0.8 s2.2_new, # 0.5 s2.1,
             "robot_cfg": SceneEntityCfg(
                 "robot",
@@ -406,7 +413,7 @@ class G1JuggleRewardsCfg:
     )
     ball_illegal_contact_penalty = RewTerm(
         func=kick_rewards.ball_illegal_contact_penalty,
-        weight= 0.0,   #-15.0,  # -15.0 s2.2,  # -10 s2.1, #0.0 s1,
+        weight= -15.0,   #-15.0,  # -15.0 s2.2,  # -10 s2.1, #0.0 s1,
         params={
             "illegal_sensor_cfgs": [
                 SceneEntityCfg("pelvis_ball_contact"),
@@ -483,7 +490,7 @@ class G1JuggleActionsCfg:
 
 @configclass
 class G1JuggleEnvCfg(ManagerBasedRLEnvCfg):
-    scene: G1JuggleSceneCfg = G1JuggleSceneCfg(num_envs=4096, env_spacing=3.0)
+    scene: G1JuggleSceneCfg = G1JuggleSceneCfg(num_envs=4096, env_spacing=2.0)
     observations: G1JuggleObservationsCfg = G1JuggleObservationsCfg()
     events: G1JuggleEventCfg = G1JuggleEventCfg()
     rewards: G1JuggleRewardsCfg = G1JuggleRewardsCfg()
