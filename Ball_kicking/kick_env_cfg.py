@@ -275,25 +275,25 @@ class G1JuggleEventCfg:
     )
 
     # For stage 1, 2.1
-    resample_leg_cmd = EventTerm(
-        func=kick_events.resample_leg_cmd,
-        mode="interval",
-        interval_range_s=(0.0, 0.0),
-        params={"period": 1.2, "lateral_offset": 0.085, "switch_offset": 0.4},
-    ) 
-
-    # For stage 2.2, 2.3
-    # ball_superposition = EventTerm(
-    #     func=kick_events.ball_superposition,
+    # resample_leg_cmd = EventTerm(
+    #     func=kick_events.resample_leg_cmd,
     #     mode="interval",
     #     interval_range_s=(0.0, 0.0),
-    #     params={
-    #         "ball_cfg": SceneEntityCfg("ball"),
-    #         "robot_cfg": SceneEntityCfg("robot"),
-    #         "left_sensor_cfg": SceneEntityCfg("left_ankle_ball_contact"),
-    #         "right_sensor_cfg": SceneEntityCfg("right_ankle_ball_contact"),
-    #     },
-    # )
+    #     params={"period": 1.2, "lateral_offset": 0.085, "switch_offset": 0.4},
+    # ) 
+
+    # For stage 2.2, 2.3
+    ball_superposition = EventTerm(
+        func=kick_events.ball_superposition,
+        mode="interval",
+        interval_range_s=(0.0, 0.0),
+        params={
+            "ball_cfg": SceneEntityCfg("ball"),
+            "robot_cfg": SceneEntityCfg("robot"),
+            "left_sensor_cfg": SceneEntityCfg("left_ankle_ball_contact"),
+            "right_sensor_cfg": SceneEntityCfg("right_ankle_ball_contact"),
+        },
+    )
 
     # ball_gravity = EventTerm(
     #     func=kick_events.ball_gravity_scale,
@@ -370,7 +370,7 @@ class G1JuggleRewardsCfg:
     )
     foot_swing_knee_extend = RewTerm(
         func=kick_rewards.foot_swing_knee_extend,
-        weight= 1.0,   #0.0,  # s2.2+, #1.0 s2.1, #4 s1
+        weight= 0.0,   #0.0,  # s2.2+, #1.0 s2.1, #4 s1
         params={
             "asset_cfg": SceneEntityCfg(
                 "robot",
@@ -397,13 +397,14 @@ class G1JuggleRewardsCfg:
     # Juggling
     ball_foot_contact = RewTerm(
         func=kick_rewards.ball_foot_contact_reward,
-        weight= 40.0,   #120.0,  # s2.3+, #80.0 s2.2, #40 s2.1, #0.0 s1,
+        weight= 80.0,   #120.0,  # s2.3+, #80.0 s2.2, #40 s2.1, #0.0 s1,
         params={
             "left_sensor_cfg": SceneEntityCfg("left_ankle_ball_contact"),
             "right_sensor_cfg": SceneEntityCfg("right_ankle_ball_contact"),
-            "min_peak_force": 10.0,  # s2.3+, # 100 s2.2_new, # 10.0 s2.1,
-            "min_ball_vel_z": 0.5,  # s2.3+,# 4 s2.2_new, # 0.5 s2.1,
-            "min_kick_interval_s": 0.8,  # s2.3+, # 0.8 s2.2_new, # 0.5 s2.1,
+            "min_peak_force": 100.0,  # s2.3+, # 100 s2.2, # 10.0 s2.1,
+            "min_ball_vel_z": 4.0,  # s2.3+,# 4 s2.2, # 0.5 s2.1,
+            "min_kick_interval_s": 0.8,  # s2.3+, # 0.8 s2.2, # 0.5 s2.1,
+            "require_commanded_leg": True, #only for S2.2 else False
             "robot_cfg": SceneEntityCfg(
                 "robot",
                 body_names=["left_ankle_roll_link", "right_ankle_roll_link"],
@@ -413,7 +414,7 @@ class G1JuggleRewardsCfg:
     )
     ball_illegal_contact_penalty = RewTerm(
         func=kick_rewards.ball_illegal_contact_penalty,
-        weight= -15.0,   #-15.0,  # -15.0 s2.2,  # -10 s2.1, #0.0 s1,
+        weight= -15.0,   #-15.0,  # -15.0 s2.2, s2.1, #0.0 s1,
         params={
             "illegal_sensor_cfgs": [
                 SceneEntityCfg("pelvis_ball_contact"),
@@ -434,7 +435,7 @@ class G1JuggleRewardsCfg:
     )
     apex_height = RewTerm(
         func=kick_rewards.apex_height_reward,
-        weight= 0.0,    #80.0,  # s2.3+  # 50.0 s2.2,  #40 s2.1, #0.0 s1,
+        weight= 50.0,    #80.0,  # s2.3+  # 50.0 s2.2,  #0.0 s2.1, #0.0 s1,
         params={"apex_min": 1.2, "apex_max": 2.8},
     )
 

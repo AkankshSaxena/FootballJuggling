@@ -238,6 +238,7 @@ def ball_foot_contact_reward(
         body_names=["left_ankle_roll_link", "right_ankle_roll_link"],
         preserve_order=True,
     ),
+    require_commanded_leg: bool = False,
 ) -> torch.Tensor:
     left_force = _filtered_contact_force_mag(env, left_sensor_cfg)
     right_force = _filtered_contact_force_mag(env, right_sensor_cfg)
@@ -285,9 +286,13 @@ def ball_foot_contact_reward(
     env.left_kick_count += (single_scored & left_contact).float()
     env.right_kick_count += (single_scored & right_contact).float()
     env.single_foot_kick_count += single_scored.float()
-    if hasattr(env, "leg_cmd"):
+    rewarded = scored
+    if require_commanded_leg or hasattr(env, "leg_cmd"):
         correct_leg = torch.where(env.leg_cmd == 0, left_contact, right_contact)
-        env.correct_leg_kick_count += (single_scored & correct_leg).float()
+        correct_leg_scored = single_scored & correct_leg
+        env.correct_leg_kick_count += correct_leg_scored.float()
+        if require_commanded_leg:
+            rewarded = correct_leg_scored
 
     log = env.extras.setdefault("log", {})
     peak = torch.maximum(left_force, right_force)
@@ -298,6 +303,7 @@ def ball_foot_contact_reward(
     )
     log["debug/new_ball_contacts"] = new_contact.float().sum().item()
     log["debug/scored_kicks"] = scored.float().sum().item()
+    log["debug/rewarded_kicks"] = rewarded.float().sum().item()
     log["debug/left_kick_count"] = env.left_kick_count.mean().item()
     log["debug/right_kick_count"] = env.right_kick_count.mean().item()
     log["debug/correct_leg_kick_fraction"] = (env.correct_leg_kick_count.sum() / env.single_foot_kick_count.sum().clamp(min=1.0)).item()
@@ -320,7 +326,7 @@ def ball_foot_contact_reward(
         log["debug/kick_offset_z"] = rel_foot[m, 2].mean().item()
         log["debug/kick_offset_n"] = m.float().sum().item()
 
-    return scored.float()
+    return rewarded.float()
 
 
 def ball_illegal_contact_penalty(
