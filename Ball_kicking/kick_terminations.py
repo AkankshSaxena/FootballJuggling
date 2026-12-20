@@ -21,7 +21,7 @@ def robot_out_of_bounds(
     env: ManagerBasedRLEnv,
     ball_cfg: SceneEntityCfg = SceneEntityCfg("ball"),
     robot_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
-    max_distance: float = 3.0,
+    max_distance: float = 1.0,
 ) -> torch.Tensor:
     ball = env.scene[ball_cfg.name]
     robot = env.scene[robot_cfg.name]

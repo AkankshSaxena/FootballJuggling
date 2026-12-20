@@ -447,15 +447,23 @@ def ball_xy_force_penalty(
     env: ManagerBasedRLEnv,
     sensor_cfgs: list[SceneEntityCfg],
     force_threshold: float = 0.1,
+    lateral_force_tolerance: float | None = None,
 ) -> torch.Tensor:
-    """Horizontal fraction of the peak contact impulse, gated on contact."""
+    """Penalize horizontal contact force, with an optional Y-only deadband."""
     total = torch.zeros(env.num_envs, device=env.device)
+
     for cfg in sensor_cfgs:
         vec, mag = _peak_contact_vec(env, cfg)
-        xy_frac = vec[:, :2].norm(dim=-1) / (mag + 1e-6)
-        total = total + torch.where(
-            mag > force_threshold, xy_frac, torch.zeros_like(xy_frac)
+        if lateral_force_tolerance is None:
+            force = vec[:, :2].norm(dim=-1)
+        else:
+            force = (vec[:, 1].abs() - lateral_force_tolerance).clamp_min(0.0)
+
+        fraction = force / (mag + 1e-6)
+        total += torch.where(
+            mag > force_threshold, fraction, torch.zeros_like(fraction)
         )
+
     env.extras.setdefault("log", {})["debug/ball_xy_force_frac"] = total.mean().item()
     return total
 
@@ -464,14 +472,21 @@ def track_ball_vel_xy_exp(
     env: ManagerBasedRLEnv,
     std: float = 0.5,
     ball_cfg: SceneEntityCfg = SceneEntityCfg("ball"),
+    lateral_speed_tolerance: float | None = None,
 ) -> torch.Tensor:
-    """Reward near-zero ball horizontal velocity."""
-    ball: RigidObject = env.scene[ball_cfg.name]
-    err = torch.sum(torch.square(ball.data.root_lin_vel_w[:, :2]), dim=1)
-    env.extras.setdefault("log", {})["debug/ball_vel_xy_mag"] = (
-        torch.sqrt(err + 1e-9).mean().item()
-    )
-    return torch.exp(-err / std**2)
+    """Reward low horizontal speed, with an optional Y-only deadband."""
+    ball = env.scene[ball_cfg.name]
+    vel_xy = ball.data.root_lin_vel_w[:, :2]
+    speed_xy = vel_xy.norm(dim=-1)
+
+    if lateral_speed_tolerance is None:
+        error = speed_xy.square()
+    else:
+        excess_y = (vel_xy[:, 1].abs() - lateral_speed_tolerance).clamp_min(0.0)
+        error = excess_y.square()
+
+    env.extras.setdefault("log", {})["debug/ball_vel_xy_mag"] = speed_xy.mean().item()
+    return torch.exp(-error / std**2)
 
 
 def track_ball_pos_xy_exp(
