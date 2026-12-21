@@ -1,85 +1,36 @@
-# FootballJuggling — H1 Humanoid Ball Juggling (RL)
+# Football juggling on the Unitree G1
 
-## 1. Overview
-Training a Unitree H1 humanoid to perform sustained football juggling using pure reinforcement learning, no motion capture, no reference trajectories, no kinematic retargeting. Policy trained with PPO (RSL-RL) in Isaac Lab on PhysX GPU, 4096 parallel environments. Behavior is shaped entirely through a staged reward curriculum: the ball starts constrained to a vertical rail at foot height, and physical constraints (Z → Y → X) are released one at a time as the policy masters each stage, ending in a fully free 0.45 kg ball. Reward terms are gated on the ball object and force thresholds (not just contact) to distinguish a genuine strike from a carry, since a frictionless ball is trivially exploitable by pure contact rewards.
+**Goal** · Keep a football airborne for 25 seconds using alternating feet, with no rail, artificial floor or scripted leg command at inference.
 
-## 2. Current Stage
-Stage 3.3 complete: sustained single-leg (right foot) free-ball juggling, bounded XY drift, working 25 s demo. Training frozen; packaging phase in progress.
+The earlier H1 policy could sustain a right-foot rally. The next challenge is to send the ball somewhere the *other* foot can reach while the kicking leg returns to support. This project trains a 29-DOF G1 with PPO in Isaac Lab. It first teaches the weight transfer, then rewards the strike, then removes the ball constraints.
 
-https://github.com/user-attachments/assets/64f6f2e4-2f3d-4168-b444-81cdae748338
+**Current state** · Stage 1 is enabled. The new policy has no reported rollout result yet. The clips below come from the previous G1 training runs. Use them to compare behavior as you retrain.
 
-## 3. Videos
-Stage 1 - Learn to swing (no ball contact) 
+[Stage-by-stage curriculum](docs/Curriculum.txt) · [Environment settings](Ball_kicking/kick_env_cfg.py) · [Reward code](Ball_kicking/kick_rewards.py) 
 
-https://github.com/user-attachments/assets/b21341cd-47f3-4cae-8b68-bb0c16bdde1d
+## What changed and why
 
+| Design choice | H1 | Earlier G1 | Current G1 and intended benefit |
+|---|---|---|---|
+| Success criterion | Sustained free ball on one foot | Alternation bonus and commanded kicks | Track valid left/right contacts, then score alternation and the ball's position at apex. One strong leg alone cannot maximize both. |
+| Swing | Hip-to-ankle arc | Track ankle XYZ, including lateral drift | Measure thigh and shin independently. The knee can lead the strike and briefly retract while the shin extends. |
+| Timing | Stage-specific motion shaping | 1.2 s cycle, 0.8 s swing | 0.6 s per foot. The first assisted contact is timed for 0.4 s and the next for 1.0 s. |
+| Ball cue | Stage 1 ball overhead | Overhead cue followed by scripted lateral shifts | A visible, non-colliding ball starts at kicking height. Continuous lateral travel makes the next side observable. |
+| Balance | Stay upright during the rally | Any grounded foot earned support credit, including two | Reward exactly one supporting foot. Penalize crossed ankles and fast descents while allowing moderate torso lean. |
+| Flight | Apex height band | Fixed height band and horizontal tracking | Smooth height reward plus a centre crossing when Y is free. The robot can reposition within kicking range. |
 
-Stage 2 (2.1 – 2.3) - Learn to kick (ball on constrained rail)
+These are design hypotheses. A fair comparison uses the same episode length and free-ball conditions, then reports results across seeds. A rail-assisted sequence cannot establish free-ball success.
 
-https://github.com/user-attachments/assets/8f16c0de-7955-4d83-8cba-59339ee5a430
+## One kick in 30 control steps
 
-https://github.com/user-attachments/assets/98f49dea-1b90-4ad4-84bc-b31ff60af1e8
+| Time | Robot | Ball |
+|---|---|---|
+| 0–0.25 s | Raise thigh toward 35°. Keep shin near vertical. | Starts 0.37 m forward and 0.085 m to either side. |
+| 0.25–0.40 s | Extend shin. Thigh tracking relaxes, then returns to 35°. | With contact enabled and Y pinned, the ball is on the striking side at 0.40 s. |
+| 0.40–0.60 s | Increase the default-pose reward gradually. Slow the descending foot near the ground. | From Stage 2, lateral transfer starts at 0.40 s. |
+| 0.70–1.00 s | Opposite leg rises and extends. | Crosses the centre at 0.70 s and reaches the opposite side at 1.00 s. |
 
-https://github.com/user-attachments/assets/94ffdb7b-694c-4269-a010-6372c13ee944
+The Stage 1 cue waits until 0.50 s to move. The rail follows elapsed time even if a kick misses. Once the rail is removed, only the strike determines where the ball travels.
 
+**Why a 0.66 m apex?** For equal contact heights and 0.60 s of ballistic flight, launch speed is about 2.94 m/s. From a 0.22 m centre height, the predicted apex is 0.22 + 2.94² / (2 × 9.81) ≈ 0.66 m. Drag, contact height and timing change the actual result.
 
-Stage 3 (3.1 – 3.3) - Learn to maintain juggling (free ball) 
-
-https://github.com/user-attachments/assets/f1fa5a1f-569d-4d8c-9f4a-eaad2f26b821
-
-https://github.com/user-attachments/assets/636f253b-14db-4416-b7f2-d80ce7dd9780
-
-https://github.com/user-attachments/assets/e6ea45d9-8f77-415c-b192-7584d6aa6bd7
-
-
-
-
-## 4. Failure Cases
-
-1. **Reward hacking** -
-   
-https://github.com/user-attachments/assets/8a442c6b-f6b7-4c00-838a-fa5a21ae84d7
-
-2. **No strike** -
-   
-https://github.com/user-attachments/assets/7ba3672e-8df0-436c-a6fc-5a417cc20f4e
-
-3. **Trapping exploit** -
-   
-https://github.com/user-attachments/assets/e0ac9624-a191-42e6-8370-7d2b75638b56
-
-4. **Ball Dropping** -
-   
-https://github.com/user-attachments/assets/787a5b2f-e46e-40ac-8e55-98b084e74fd2
-
-
-## 5. System Specs
-
-**Cloud VM (primary)**
-
-| | |
-|---|---|
-| GPU | A6000 / L40S 48GB |
-| Driver | 550 |
-| Isaac Sim | 5.1.0 |
-| Isaac Lab | v2.3.2 (hard-pinned) |
-| Python | 3.11 |
-| Torch | 2.7.0+cu128 |
-| RL library | RSL-RL 3.1.2 (PPO) |
-| Physics | PhysX GPU |
-| Parallel envs | 4096 |
-| Logging | WandB |
-
-## 6. Errors Found & Fixed
-
-| Issue | Fix |
-|---|---|
-| Isaac Lab `main` drifted to v3.0 (Py3.12, Isaac Sim 6.0) | Hard-pin to `v2.3.2` |
-| `setuptools>=81` drops `pkg_resources`, breaks `flatdict==4.0.1` build | Pin `setuptools<81` |
-| `H1_MINIMAL_CFG` has no collision geometry — no contact registered | Use `H1_CFG` |
-| `net_forces_w_history` aggregates all contacts (ground/self) — false-positive rewards | Use `force_matrix_w_history` (ball-filtered) |
-| PhysX GPU puts free-flying ball to sleep, ignores scripted velocity writes | `sleep_threshold=0.0` on ball rigid body |
-| `preserve_order=False` in `SceneEntityCfg` silently misassigns body indices | Always set `preserve_order=True` |
-| Curriculum released X-axis (fore-aft) before Y-axis (lateral) — opened a drift-based reward-hacking path | Reordered axis release to Z → Y → X |
-| `ball_gravity_scale` (reduced effective gravity) let the policy loft the ball off under-powered, non-genuine strikes | Disabled reduced-gravity event; train on true gravity only |
-| Compounded entropy/noise_std runaway (stagnated at 1.4) for stage 2.3  | Lowered `entropy_coef` 0.01 → 0.005, raised `apex_height` band to 1.2–2.8 m, raised `ball_foot_contact` min-force threshold |

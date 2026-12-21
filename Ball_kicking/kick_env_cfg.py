@@ -2,7 +2,6 @@ import isaaclab.sim as sim_utils
 import isaaclab.envs.mdp as mdp
 from isaaclab.assets import ArticulationCfg, RigidObjectCfg, AssetBaseCfg
 from isaaclab.envs import ManagerBasedRLEnvCfg
-
 from isaaclab.managers import EventTermCfg as EventTerm
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
@@ -11,9 +10,9 @@ from isaaclab.managers import SceneEntityCfg
 from isaaclab.managers import TerminationTermCfg as DoneTerm
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.utils import configclass
+from isaaclab.utils.noise import AdditiveUniformNoiseCfg as Unoise
 from isaaclab.terrains import TerrainImporterCfg
 from isaaclab.sensors import ContactSensorCfg
-
 from unitree_rl_lab.assets.robots.unitree import UNITREE_G1_29DOF_CFG
 from unitree_rl_lab.tasks.locomotion.mdp import (
     kick_events,
@@ -24,7 +23,6 @@ from unitree_rl_lab.tasks.locomotion.mdp import (
 
 @configclass
 class G1JuggleSceneCfg(InteractiveSceneCfg):
-    """Scene: robot, ball, ground, contact sensors."""
 
     terrain = TerrainImporterCfg(
         prim_path="/World/ground",
@@ -54,7 +52,7 @@ class G1JuggleSceneCfg(InteractiveSceneCfg):
                 sleep_threshold=0.0,
             ),
             mass_props=sim_utils.MassPropertiesCfg(mass=0.45),
-            collision_props=sim_utils.CollisionPropertiesCfg(),
+            collision_props=sim_utils.CollisionPropertiesCfg(collision_enabled=False),  # True from S2.1
             visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.9, 0.1, 0.1)),
             physics_material=sim_utils.RigidBodyMaterialCfg(
                 static_friction=0.0,
@@ -62,9 +60,7 @@ class G1JuggleSceneCfg(InteractiveSceneCfg):
                 restitution=0.8,
             ),
         ),
-        # init_state=RigidObjectCfg.InitialStateCfg(pos=(0.0, 0.0, 3.0)),   #s1
-        # init_state=RigidObjectCfg.InitialStateCfg(pos=(0.37, -0.085, 0.22)),  # s2
-        init_state=RigidObjectCfg.InitialStateCfg(pos=(0.55, -0.085, 2.0)),  # s3
+        init_state=RigidObjectCfg.InitialStateCfg(pos=(0.37, -0.085, 0.22)),
     )
 
     light = AssetBaseCfg(
@@ -163,54 +159,43 @@ class G1JuggleSceneCfg(InteractiveSceneCfg):
         filter_prim_paths_expr=["{ENV_REGEX_NS}/Ball.*"],
     )
 
-
 @configclass
 class G1JuggleObservationsCfg:
-    """Policy observations."""
-
     @configclass
     class PolicyCfg(ObsGroup):
-        base_lin_vel = ObsTerm(func=mdp.base_lin_vel)
-        base_ang_vel = ObsTerm(func=mdp.base_ang_vel)
-        joint_pos = ObsTerm(func=mdp.joint_pos)
-        joint_vel = ObsTerm(func=mdp.joint_vel)
-        projected_gravity = ObsTerm(func=mdp.projected_gravity)
-
-        ball_pos_robot_frame = ObsTerm(
-            func=kick_observations.ball_position_in_robot_frame
-        )
-        ball_lin_vel_robot_frame = ObsTerm(
-            func=kick_observations.ball_linear_velocity_in_robot_frame
-        )
+        base_ang_vel = ObsTerm(func=kick_observations.base_angular_velocity, scale=0.2, noise=Unoise(n_min=-0.2, n_max=0.2))
+        projected_gravity = ObsTerm(func=kick_observations.projected_gravity, noise=Unoise(n_min=-0.05, n_max=0.05))
+        joint_pos = ObsTerm(func=kick_observations.joint_position_rel, noise=Unoise(n_min=-0.01, n_max=0.01))
+        joint_vel = ObsTerm(func=kick_observations.joint_velocity, scale=0.05, noise=Unoise(n_min=-1.5, n_max=1.5))
+        last_action = ObsTerm(func=kick_observations.last_action)
+        ball_pos_robot_frame = ObsTerm(func=kick_observations.ball_position_in_robot_frame, params={"noise_ratio": 0.02})
+        ball_lin_vel_robot_frame = ObsTerm(func=kick_observations.ball_linear_velocity_in_robot_frame)
         feet_position_in_robot_frame = ObsTerm(
             func=kick_observations.feet_position_in_robot_frame,
-            params={
-                "robot_cfg": SceneEntityCfg(
-                    "robot",
-                    body_names=["left_ankle_roll_link", "right_ankle_roll_link"],
-                    preserve_order=True,
-                )
-            },
+            params={"robot_cfg": SceneEntityCfg("robot", body_names=["left_ankle_roll_link", "right_ankle_roll_link"], preserve_order=True)},
         )
-        knees_position_in_robot_frame = ObsTerm(
-            func=kick_observations.knees_position_in_robot_frame,
-            params={
-                "robot_cfg": SceneEntityCfg(
-                    "robot",
-                    body_names=["left_knee_link", "right_knee_link"],
-                    preserve_order=True,
-                )
-            },
-        )
+        swing_phase = ObsTerm(func=kick_observations.swing_phase, params={"period": 0.6, "enabled": True})  # False from S2.1
+        # ball_detection_status = ObsTerm(func=kick_observations.ball_detection_status)  # Enable with perception
 
-        swing_phase = ObsTerm(
-            func=kick_observations.swing_phase,
-            params={
-                "theta_max_deg": 45,
-                "swing_time": 0.8,
-                "period": 1.2,
-            },
+        def __post_init__(self):
+            self.enable_corruption = True
+            self.concatenate_terms = True
+
+    @configclass
+    class CriticCfg(ObsGroup):
+        base_lin_vel = ObsTerm(func=kick_observations.base_linear_velocity)
+        base_ang_vel = ObsTerm(func=kick_observations.base_angular_velocity, scale=0.2)
+        projected_gravity = ObsTerm(func=kick_observations.projected_gravity)
+        joint_pos = ObsTerm(func=kick_observations.joint_position_rel)
+        joint_vel = ObsTerm(func=kick_observations.joint_velocity, scale=0.05)
+        last_action = ObsTerm(func=kick_observations.last_action)
+        ball_pos_robot_frame = ObsTerm(func=kick_observations.ball_position_in_robot_frame)
+        ball_lin_vel_robot_frame = ObsTerm(func=kick_observations.ball_linear_velocity_in_robot_frame)
+        feet_position_in_robot_frame = ObsTerm(
+            func=kick_observations.feet_position_in_robot_frame,
+            params={"robot_cfg": SceneEntityCfg("robot", body_names=["left_ankle_roll_link", "right_ankle_roll_link"], preserve_order=True)},
         )
+        swing_phase = ObsTerm(func=kick_observations.swing_phase, params={"period": 0.6, "enabled": True})  # False from S2.1
         last_contact_foot = ObsTerm(func=kick_observations.last_contact_foot)
 
         def __post_init__(self):
@@ -218,106 +203,120 @@ class G1JuggleObservationsCfg:
             self.concatenate_terms = True
 
     policy: PolicyCfg = PolicyCfg()
-
+    critic: CriticCfg = CriticCfg()
 
 @configclass
 class G1JuggleEventCfg:
-    reset_base = EventTerm(
-        func=mdp.reset_root_state_uniform,
-        mode="reset",
+    # S4 only. Also set replicate_physics=False in G1JuggleEnvCfg.
+    # ball_radius = EventTerm(
+    #     func=kick_events.randomize_ball_radius,
+    #     mode="prestartup",
+    #     params={"radius_range": (0.11, 0.12)},
+    # )
+
+    robot_material = EventTerm(
+        func=kick_events.randomize_robot_material,
+        mode="startup",
         params={
-            "pose_range": {"x": (-0.5, 0.5), "y": (-0.5, 0.5), "yaw": (-3.14, 3.14)},
-            "velocity_range": {
-                "x": (0.0, 0.0),
-                "y": (0.0, 0.0),
-                "z": (0.0, 0.0),
-                "roll": (0.0, 0.0),
-                "pitch": (0.0, 0.0),
-                "yaw": (0.0, 0.0),
-            },
+            "static_friction_range": (0.3, 1.0),
+            "dynamic_friction_range": (0.3, 1.0),
+            "restitution_range": (0.0, 0.0),
+            "num_buckets": 64,
         },
     )
+    robot_mass = EventTerm(
+        func=kick_events.randomize_robot_mass,
+        mode="startup",
+        params={"mass_range": (-1.0, 3.0)},
+    )
 
+    # S2.1+
+    # ball_properties = EventTerm(
+    #     func=kick_events.randomize_ball_properties,
+    #     mode="startup",
+    #     params={
+    #         "mass_range": (0.40, 0.46),
+    #         "static_friction_range": (0.2, 0.6),
+    #         "dynamic_friction_range": (0.2, 0.6),
+    #         "restitution_range": (0.65, 0.85),
+    #         "num_buckets": 64,
+    #     },
+    # )
+
+    reset_base = EventTerm(
+        func=kick_events.reset_base,
+        mode="reset",
+        params={"position_range": (-0.5, 0.5), "yaw_range": (-3.14, 3.14)},
+    )
     reset_robot_joints = EventTerm(
-        func=mdp.reset_joints_by_scale,
+        func=kick_events.reset_robot_joints,
         mode="reset",
-        params={"position_range": (1.0, 1.0), "velocity_range": (0.0, 0.0)},
+        params={"position_range": (1.0, 1.0), "velocity_range": (-1.0, 1.0)},
     )
-
-    reset_leg_cmd = EventTerm(
-        func=kick_events.reset_leg_cmd,
+    reset_episode_buffers = EventTerm(func=kick_events.reset_episode_buffers, mode="reset")
+    reset_gravity_tilt = EventTerm(
+        func=kick_events.reset_gravity_tilt,
         mode="reset",
-        params={"lateral_offset": 0.085},
+        params={"max_tilt_deg": 2.0},  # Robot only, S1 through S3.4
     )
-
     reset_ball = EventTerm(
         func=kick_events.reset_ball_state,
         mode="reset",
         params={
-            "distance_offset": 0.37, #0.37
-            "lateral_offset": 0.085,   #0.085,
-            "height_offset": 2.00,  # s3+, #0.22 s2, #3 s1
+            "distance_offset": 0.37,
+            "lateral_offset": 0.085,
+            "height_offset": 0.22,  # S3.2+ use a drop height, e.g. 1.0 m for first contact near 0.4 s
+            "x_noise": 0.0,
+            "y_noise": 0.0,
+            "z_noise": 0.0,
         },
     )
+    push_robot = EventTerm(
+        func=kick_events.push_robot,
+        mode="interval",
+        interval_range_s=(5.0, 5.0),
+        params={"velocity_range": (-0.5, 0.5)},
+    )
 
+    # S1 and S2 follow both axes. S3.1 fixes X at reset and retains robot-relative Y.
+    # S3.2 removes the floor. Suggested S3.3 frees Y, S3.4+ frees both axes.
+    # Comment out this whole term when both axes and the floor are free.
     constrain_ball = EventTerm(
-        func=kick_events.constrain_ball_to_z_axis,
+        func=kick_events.constrain_ball,
         mode="interval",
         interval_range_s=(0.0, 0.0),
         params={
-            "ball_cfg": SceneEntityCfg("ball"),
-            "robot_cfg": SceneEntityCfg("robot"),
-            "min_height": 0.22,  # 0.0 s3,  # 0.22 s2, # 3.0 s1
-            "follow_robot": True, # False 2.3+
-            "pin_x": True,
-            "pin_y": False,
+            "stage_one": True,  # False from S2.1
+            "pin_x": True,  # False from S3.4
+            "pin_y": True,  # False from S3.3
+            "follow_robot_x": True,  # False from S3.1
+            "follow_robot_y": True,
+            "artificial_floor": True,  # False from S3.2
+            "min_height": 0.22,
+            "distance_offset": 0.37,
+            "lateral_offset": 0.085,
+            "period": 0.6,
+            "transfer_start": 0.5,  # S1
+            "transfer_duration": 0.5,  # S1
+            "contact_time": 0.4,  # S2+ while Y is pinned
         },
     )
 
-    # For stage 1, 2.1
-    # resample_leg_cmd = EventTerm(
-    #     func=kick_events.resample_leg_cmd,
-    #     mode="interval",
-    #     interval_range_s=(0.0, 0.0),
-    #     params={"period": 1.2, "lateral_offset": 0.085, "switch_offset": 0.4},
-    # ) 
-
-    # For stage 2.2, 2.3
-    # ball_superposition = EventTerm(
-    #     func=kick_events.ball_superposition,
-    #     mode="interval",
-    #     interval_range_s=(0.0, 0.0),
-    #     params={
-    #         "ball_cfg": SceneEntityCfg("ball"),
-    #         "robot_cfg": SceneEntityCfg("robot"),
-    #         "left_sensor_cfg": SceneEntityCfg("left_ankle_ball_contact"),
-    #         "right_sensor_cfg": SceneEntityCfg("right_ankle_ball_contact"),
-    #     },
-    # )
-
-    # ball_gravity = EventTerm(
-    #     func=kick_events.ball_gravity_scale,
-    #     mode="interval",
-    #     interval_range_s=(0.0, 0.0),
-    #     params={"ball_cfg": SceneEntityCfg("ball"), "k": 1.0},
-    # )
-
-
 @configclass
 class G1JuggleRewardsCfg:
-    # Regularization
+    #Stability and regularization
     termination_penalty = RewTerm(func=kick_rewards.termination_penalty, weight=-100.0)
-    orientation_penalty = RewTerm(func=mdp.flat_orientation_l2, weight=-1.0)
-    action_rate_l2 = RewTerm(func=mdp.action_rate_l2, weight=-0.01)
+    orientation_penalty = RewTerm(func=kick_rewards.torso_orientation_penalty, weight=-1.0, params={"pitch_deg": 10.0, "roll_deg": 5.0})
+    action_rate_l2 = RewTerm(func=kick_rewards.action_rate_l2, weight=-0.01)
     lin_vel_z_l2 = RewTerm(func=kick_rewards.lin_vel_z_l2, weight=-1.5)
 
     dof_pos_limits = RewTerm(
-        func=mdp.joint_pos_limits,
+        func=kick_rewards.joint_pos_limits,
         weight=-1.0,
         params={"asset_cfg": SceneEntityCfg("robot", joint_names=".*_ankle_.*_joint")},
     )
     joint_deviation_hip = RewTerm(
-        func=mdp.joint_deviation_l1,
+        func=kick_rewards.joint_deviation_l1,
         weight=-0.2,
         params={
             "asset_cfg": SceneEntityCfg(
@@ -326,7 +325,7 @@ class G1JuggleRewardsCfg:
         },
     )
     joint_deviation_arms = RewTerm(
-        func=mdp.joint_deviation_l1,
+        func=kick_rewards.joint_deviation_l1,
         weight=-0.1,
         params={
             "asset_cfg": SceneEntityCfg(
@@ -335,147 +334,108 @@ class G1JuggleRewardsCfg:
         },
     )
     joint_deviation_torso = RewTerm(
-        func=mdp.joint_deviation_l1,
+        func=kick_rewards.joint_deviation_l1,
         weight=-0.1,
         params={"asset_cfg": SceneEntityCfg("robot", joint_names="waist_.*_joint")},
     )
-    feet_slide = RewTerm(
-        func=kick_rewards.feet_slide,
-        weight=-0.35,
-        params={
-            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*ankle_roll_link"),
-            "asset_cfg": SceneEntityCfg("robot", body_names=".*ankle_roll_link"),
-        },
-    )
-    track_ang_vel_z = RewTerm(
-        func=kick_rewards.track_ang_vel_z_exp, weight=1.0, params={"std": 0.5}
-    )
-    track_lin_vel_xy = RewTerm(
-        func=kick_rewards.track_lin_vel_xy_exp, weight=1.0, params={"std": 0.5}
-    )
 
-    # Stability
-    ball_robot_dist = RewTerm(
-        func=kick_rewards.ball_robot_dist_reward,
-        weight= 0.15,   #0.15,  # s3.2+, #0.1 s3.1,  #0.1 s2.3,  #0.0,
-        params={"kick_range": 0.0, "std": 1.0},
+    feet_slide = RewTerm(func=kick_rewards.feet_slide, weight=-0.35, params={"force_threshold": 1.0})
+
+    #Swing and support leg
+    one_foot_ground_contact = RewTerm(func=kick_rewards.one_foot_ground_contact, weight=0.5, params={"force_threshold": 1.0})
+    foot_separation = RewTerm(
+        func=kick_rewards.foot_separation_penalty,
+        weight=-50.0,  # New, provisional
+        params={"min_separation": 0.10},
     )
-    one_foot_ground_contact = RewTerm(
-        func=kick_rewards.one_foot_ground_contact,
-        weight=0.5,
-        params={
-            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_ankle_roll_link"),
-            "force_threshold": 1.0,
-        },
+    landing_velocity = RewTerm(
+        func=kick_rewards.landing_velocity_penalty,
+        weight=-1.0,  # New, provisional
+        params={"height_limit": 0.05, "speed_limit": 0.30, "sole_offset": 0.035},
     )
     foot_swing_knee_extend = RewTerm(
         func=kick_rewards.foot_swing_knee_extend,
-        weight= 0.0,   #0.0,  # s2.2+, #1.0 s2.1, #4 s1
+        weight=4.0,  # S2.1 1.0, S2.2+ 0.0
         params={
-            "asset_cfg": SceneEntityCfg(
-                "robot",
-                body_names=[
-                    "left_hip_pitch_link", "left_ankle_roll_link",
-                    "right_hip_pitch_link", "right_ankle_roll_link",
-                ],
-                preserve_order=True,
-            ),
-            "sensor_cfg": SceneEntityCfg(
-                "contact_forces",
-                body_names=["left_ankle_roll_link", "right_ankle_roll_link"],
-                preserve_order=True,
-            ),
-            "h": 0.6493,
-            "h_prime": 0.6561,
-            "theta_max_deg": 45,
-            "swing_time": 0.8,
-            "period": 1.2,
-            "std": 0.15,
+            "period": 0.6,
+            "lift_time": 0.25,
+            "swing_time": 0.40,
+            "theta_max_deg": 35.0,
+            "angle_std_deg": 10.0,
+            "rest_std": 0.25,
+            "sole_weight": 0.15,
         },
     )
 
-    # Juggling
-    ball_foot_contact = RewTerm(
-        func=kick_rewards.ball_foot_contact_reward,
-        weight= 120.0,   #120.0,  # s2.3+, #80.0 s2.2, #40 s2.1, #0.0 s1,
-        params={
-            "left_sensor_cfg": SceneEntityCfg("left_ankle_ball_contact"),
-            "right_sensor_cfg": SceneEntityCfg("right_ankle_ball_contact"),
-            "min_peak_force": 100.0,  # s2.3+, # 100 s2.2, # 10.0 s2.1,
-            "min_ball_vel_z": 4.0,  # s2.3+,# 4 s2.2, # 0.5 s2.1,
-            "min_kick_interval_s": 0.8,  # s2.3+, # 0.8 s2.2, # 0.5 s2.1,
-            "require_commanded_leg": False, #only for S2.2 else False
-            "robot_cfg": SceneEntityCfg(
-                "robot",
-                body_names=["left_ankle_roll_link", "right_ankle_roll_link"],
-                preserve_order=True,
-            ),
-        },
-    )
-    ball_illegal_contact_penalty = RewTerm(
-        func=kick_rewards.ball_illegal_contact_penalty,
-        weight= -15.0,   #-15.0,  # -15.0 s2.2, s2.1, #0.0 s1,
-        params={
-            "illegal_sensor_cfgs": [
-                SceneEntityCfg("pelvis_ball_contact"),
-                SceneEntityCfg("torso_ball_contact"),
-                SceneEntityCfg("left_knee_ball_contact"),
-                SceneEntityCfg("right_knee_ball_contact"),
-                SceneEntityCfg("left_shoulder_pitch_ball_contact"),
-                SceneEntityCfg("right_shoulder_pitch_ball_contact"),
-                SceneEntityCfg("left_shoulder_roll_ball_contact"),
-                SceneEntityCfg("right_shoulder_roll_ball_contact"),
-                SceneEntityCfg("left_shoulder_yaw_ball_contact"),
-                SceneEntityCfg("right_shoulder_yaw_ball_contact"),
-                SceneEntityCfg("left_elbow_ball_contact"),
-                SceneEntityCfg("right_elbow_ball_contact"),
-            ],
-            "force_threshold": 0.1,
-        },
-    )
-    apex_height = RewTerm(
-        func=kick_rewards.apex_height_reward,
-        weight= 80.0,    #80.0,  # s2.3+  # 50.0 s2.2,  #0.0 s2.1, #0.0 s1,
-        params={"apex_min": 1.2, "apex_max": 2.8},
-    )
+    #Ball contact and apex
+    # S2.1+ Keep contact first and nonzero whenever apex or alternation is enabled.
+    # ball_foot_contact = RewTerm(
+    #     func=kick_rewards.ball_foot_contact_reward,
+    #     weight=40.0,  # S2.2 80.0, S2.3+ 120.0
+    #     params={
+    #         "left_sensor_cfg": SceneEntityCfg("left_ankle_ball_contact"),
+    #         "right_sensor_cfg": SceneEntityCfg("right_ankle_ball_contact"),
+    #         "min_peak_force": 10.0,  # Previous S2.2+ 100.0
+    #         "min_ball_vel_z": 0.5,  # Tune for 0.6 s flight
+    #         "min_kick_interval_s": 0.5,
+    #         "require_commanded_leg": False,  # True only in S2.2
+    #     },
+    # )
+    # ball_illegal_contact_penalty = RewTerm(
+    #     func=kick_rewards.ball_illegal_contact_penalty,
+    #     weight=-15.0,
+    #     params={
+    #         "illegal_sensor_cfgs": [
+    #             SceneEntityCfg("pelvis_ball_contact"),
+    #             SceneEntityCfg("torso_ball_contact"),
+    #             SceneEntityCfg("left_knee_ball_contact"),
+    #             SceneEntityCfg("right_knee_ball_contact"),
+    #             SceneEntityCfg("left_shoulder_pitch_ball_contact"),
+    #             SceneEntityCfg("right_shoulder_pitch_ball_contact"),
+    #             SceneEntityCfg("left_shoulder_roll_ball_contact"),
+    #             SceneEntityCfg("right_shoulder_roll_ball_contact"),
+    #             SceneEntityCfg("left_shoulder_yaw_ball_contact"),
+    #             SceneEntityCfg("right_shoulder_yaw_ball_contact"),
+    #             SceneEntityCfg("left_elbow_ball_contact"),
+    #             SceneEntityCfg("right_elbow_ball_contact"),
+    #         ],
+    #         "force_threshold": 0.1,
+    #     },
+    # )
 
-    # Debug
-    log_kinematics = RewTerm(func=kick_rewards.log_kinematics, weight=1.0)
+    # S2.2+
+    # apex_height = RewTerm(
+    #     func=kick_rewards.apex_height_reward,
+    #     weight=50.0,  # S2.3+ 80.0
+    #     params={"target_height": 0.66, "std": 0.10},
+    # )
 
-    # Later stage rewards
-    ball_xy_force_penalty = RewTerm(
-        func=kick_rewards.ball_xy_force_penalty,
-        weight= -2.0,  #-2.0, s3.1+,  # 0.0,
-        params={
-            "sensor_cfgs": [
-                SceneEntityCfg("left_ankle_ball_contact"),
-                SceneEntityCfg("right_ankle_ball_contact"),
-            ],
-            "force_threshold": 0.1,
-            "lateral_force_tolerance": 10.0,
-        },
-    )
-    track_ball_vel_xy = RewTerm(
-        func=kick_rewards.track_ball_vel_xy_exp,
-        weight= 1.0,  #1.0, s3.1+,  # 0.0,
-        params={"std": 0.5, "lateral_speed_tolerance": 0.4},
-    )
-    track_ball_pos_xy = RewTerm(
-        func=kick_rewards.track_ball_pos_xy_exp,
-        weight= 1.0,  #1.0, s3.1+,  # 0.0,
-        params={"std": 0.5, "reach": 0.5},
-    )
-    alternate_foot_bonus = RewTerm(
-        func=kick_rewards.alternate_foot_bonus,
-        weight=150.0,
-    )
+    # S2.3+ Suggested start for alternation and distance
+    # alternate_foot_bonus = RewTerm(func=kick_rewards.alternate_foot_bonus, weight=150.0)
+    # ball_robot_dist = RewTerm(
+    #     func=kick_rewards.ball_robot_dist_penalty,
+    #     weight=-0.10,  # S3.2+ -0.15, negative because this is now a cost
+    #     params={"allowed_distance": 0.50},
+    # )
 
+    # S3.3+ Enable only after freeing Y. Both weights are provisional.
+    # apex_y = RewTerm(
+    #     func=kick_rewards.apex_y_reward,
+    #     weight=50.0,
+    #     params={"radius": 0.085, "sigma": 0.0241},
+    # )
+    # apex_y_outside = RewTerm(
+    #     func=kick_rewards.apex_y_penalty,
+    #     weight=-1000.0,
+    #     params={"radius": 0.085},
+    # )
 
 @configclass
 class G1JuggleTerminationsCfg:
     time_out = DoneTerm(func=kick_terminations.time_out, time_out=True)
     robot_falls = DoneTerm(func=kick_terminations.torso_height_below)
     robot_out_of_bounds = DoneTerm(func=kick_terminations.robot_out_of_bounds)
+    # S3.2+ Enable when removing the artificial floor
     # ball_on_ground = DoneTerm(
     #     func=kick_terminations.ball_on_ground_timeout,
     #     time_out=False,
@@ -492,7 +452,7 @@ class G1JuggleActionsCfg:
 
 @configclass
 class G1JuggleEnvCfg(ManagerBasedRLEnvCfg):
-    scene: G1JuggleSceneCfg = G1JuggleSceneCfg(num_envs=4096, env_spacing=2.0)
+    scene: G1JuggleSceneCfg = G1JuggleSceneCfg(num_envs=4096, env_spacing=2.0, replicate_physics=True)  # False for S4 radius
     observations: G1JuggleObservationsCfg = G1JuggleObservationsCfg()
     events: G1JuggleEventCfg = G1JuggleEventCfg()
     rewards: G1JuggleRewardsCfg = G1JuggleRewardsCfg()
@@ -503,6 +463,7 @@ class G1JuggleEnvCfg(ManagerBasedRLEnvCfg):
         self.episode_length_s = 25.0
         self.decimation = 4
         self.sim.dt = 0.005
+        self.sim.render_interval = self.decimation
         self.sim.physx.solver_type = 1
         self.scene.robot.spawn.articulation_props.solver_position_iteration_count = 8
         self.scene.robot.spawn.articulation_props.solver_velocity_iteration_count = 1

@@ -1,533 +1,406 @@
-from __future__ import annotations
-import torch
 import math
-from typing import TYPE_CHECKING
-import isaaclab.utils.math as math_utils
-from isaaclab.assets import Articulation, RigidObject
+import torch
+from isaaclab.envs import ManagerBasedRLEnv
 from isaaclab.managers import SceneEntityCfg
-from isaaclab.sensors import ContactSensor
 
-from . import kick_swing
+def _log(
+    env: ManagerBasedRLEnv,
+    **metrics: torch.Tensor,
+) -> None:
+    log = env.extras.setdefault("log", {})
+    log.update({"debug/" + key: value.detach() for key, value in metrics.items()})
 
-if TYPE_CHECKING:
-    from isaaclab.envs import ManagerBasedRLEnv
+def _event_means(
+    env: ManagerBasedRLEnv,
+    group: str,
+    mask: torch.Tensor,
+    **values: torch.Tensor,
+) -> None:
+    if not hasattr(env, "_juggle_debug"):
+        env._juggle_debug = {}
+    weights = mask.float()
+    sums = torch.stack([weights.sum(), *((v.detach() * weights).sum() for v in values.values())])
+    previous = env._juggle_debug.get(group)
+    if previous is not None:
+        sums = sums + math.exp(-env.step_dt) * previous
+    env._juggle_debug[group] = sums
+    means = sums[1:] / sums[0].clamp_min(1e-8)
+    _log(env, **dict(zip(values, means.unbind())))
 
+def _log_kinematics(env: ManagerBasedRLEnv) -> None:
+    robot = env.scene["robot"].data
+    ball = env.scene["ball"].data
+    delta = ball.root_pos_w[:, :2] - robot.root_pos_w[:, :2]
+    forward, left = _axes(robot.root_quat_w)
+    _log(env, robot_ball_dist=delta.norm(dim=-1).mean(),
+         ball_x=(delta * forward).sum(-1).mean(),
+         ball_y=(delta * left).sum(-1).mean(),
+         ball_z=(ball.root_pos_w[:, 2] - env.scene.env_origins[:, 2]).mean(),
+         ball_vel_xy=ball.root_lin_vel_w[:, :2].norm(dim=-1).mean())
 
-# Regularization
+def _indices(env: ManagerBasedRLEnv) -> tuple:
+    if not hasattr(env, "_juggle_indices"):
+        robot = env.scene["robot"]
+        sensor = env.scene.sensors["contact_forces"]
+        sides = ("left", "right")
+        def bodies(link: str) -> torch.Tensor:
+            return torch.tensor([robot.body_names.index(f"{side}_{link}_link") for side in sides],
+                                device=env.device)
+        joints = ("hip_pitch", "hip_roll", "hip_yaw", "knee", "ankle_pitch", "ankle_roll")
+        env._juggle_indices = (
+            robot.body_names.index("torso_link"), bodies("hip_pitch"), bodies("knee"),
+            bodies("ankle_roll"),
+            torch.tensor([sensor.body_names.index(f"{s}_ankle_roll_link") for s in sides],
+                         device=env.device),
+            torch.tensor([[robot.joint_names.index(f"{s}_{j}_joint") for j in joints]
+                          for s in sides], device=env.device),
+            torch.arange(env.num_envs, device=env.device),
+        )
+    return env._juggle_indices
+
+def _axes(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    w, x, y, z = q.unbind(-1)
+    yaw = torch.atan2(2 * (w*z + x*y), 1 - 2 * (y*y + z*z))
+    c, s = yaw.cos(), yaw.sin()
+    return torch.stack((c, s), -1), torch.stack((-s, c), -1)
+
+def _up(env: ManagerBasedRLEnv) -> torch.Tensor:
+    if hasattr(env, "effective_gravity"):
+        return -env.effective_gravity
+    data = env.scene["robot"].data
+    return -data.GRAVITY_VEC_W.expand_as(data.root_pos_w)
+
+def _ground(
+    env: ManagerBasedRLEnv,
+    threshold: float,
+) -> torch.Tensor:
+    ids = _indices(env)[4]
+    sensors = env.scene.sensors
+    force_z = sensors["contact_forces"].data.net_forces_w[:, ids, 2]
+    ball_z = torch.stack([
+        sensors[f"{s}_ankle_ball_contact"].data.force_matrix_w[..., 2].flatten(1).sum(1)
+        for s in ("left", "right")
+    ], 1)
+    return (force_z - ball_z) > threshold
+
+#Stability and regularization
 def termination_penalty(env: ManagerBasedRLEnv) -> torch.Tensor:
     return env.reset_terminated.float()
 
-
-def track_lin_vel_xy_exp(
+def torso_orientation_penalty(
     env: ManagerBasedRLEnv,
-    std: float,
-    robot_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    pitch_deg: float = 10.0,
+    roll_deg: float = 5.0,
 ) -> torch.Tensor:
-    """Reward zero base XY velocity."""
-    robot: Articulation = env.scene[robot_cfg.name]
-    v_xy = robot.data.root_lin_vel_w[:, :2]
-    err = torch.sum(torch.square(v_xy), dim=1)
-    return torch.exp(-err / std**2)
+    q = env.scene["robot"].data.body_quat_w[:, _indices(env)[0]]
+    up = _up(env)
+    v = 2 * torch.linalg.cross(q[:, 1:], up)
+    local = up - q[:, :1] * v + torch.linalg.cross(q[:, 1:], v)
+    pitch = torch.asin(local[:, 0].clamp(-1, 1)).abs()
+    roll = torch.atan2(local[:, 1], local[:, 2]).abs()
+    _log(env, torso_abs_pitch_deg=pitch.mean().rad2deg(), torso_abs_roll_deg=roll.mean().rad2deg())
+    return ((pitch - math.radians(pitch_deg)).relu().square()
+            + (roll - math.radians(roll_deg)).relu().square())
 
+def action_rate_l2(env: ManagerBasedRLEnv) -> torch.Tensor:
+    return (env.action_manager.action - env.action_manager.prev_action).square().sum(-1)
 
-def track_ang_vel_z_exp(
+def lin_vel_z_l2(env: ManagerBasedRLEnv) -> torch.Tensor:
+    return env.scene["robot"].data.root_lin_vel_w[:, 2].square()
+
+def joint_pos_limits(
     env: ManagerBasedRLEnv,
-    std: float,
-    robot_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    asset_cfg: SceneEntityCfg,
 ) -> torch.Tensor:
-    """Reward zero yaw rate."""
-    robot: Articulation = env.scene[robot_cfg.name]
-    err = torch.square(robot.data.root_ang_vel_w[:, 2])
-    return torch.exp(-err / std**2)
+    data = env.scene[asset_cfg.name].data
+    q = data.joint_pos[:, asset_cfg.joint_ids]
+    limits = data.soft_joint_pos_limits[:, asset_cfg.joint_ids]
+    return ((limits[..., 0] - q).relu() + (q - limits[..., 1]).relu()).sum(-1)
 
-
-def lin_vel_z_l2(
-    env: ManagerBasedRLEnv, robot_cfg: SceneEntityCfg = SceneEntityCfg("robot")
+def joint_deviation_l1(
+    env: ManagerBasedRLEnv,
+    asset_cfg: SceneEntityCfg,
 ) -> torch.Tensor:
-    """Penalize vertical base velocity."""
-    robot: Articulation = env.scene[robot_cfg.name]
-    return torch.square(robot.data.root_lin_vel_b[:, 2])
-
+    data = env.scene[asset_cfg.name].data
+    return (data.joint_pos[:, asset_cfg.joint_ids]
+            - data.default_joint_pos[:, asset_cfg.joint_ids]).abs().sum(-1)
 
 def feet_slide(
     env: ManagerBasedRLEnv,
-    sensor_cfg: SceneEntityCfg,
-    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
-) -> torch.Tensor:
-    """Penalize foot XY velocity while that foot is in ground contact."""
-    cs: ContactSensor = env.scene.sensors[sensor_cfg.name]
-    asset: Articulation = env.scene[asset_cfg.name]
-    contacts = (
-        cs.data.net_forces_w_history[:, :, sensor_cfg.body_ids, :]
-        .norm(dim=-1)
-        .max(dim=1)[0]
-        > 1.0
-    )
-    body_vel = asset.data.body_lin_vel_w[:, asset_cfg.body_ids, :2]
-    return torch.sum(body_vel.norm(dim=-1) * contacts, dim=1)
-
-
-# Stability
-def ball_robot_dist_reward(
-    env: ManagerBasedRLEnv,
-    ball_cfg: SceneEntityCfg = SceneEntityCfg("ball"),
-    robot_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
-    kick_range: float = 0.0,
-    std: float = 1.0,
-) -> torch.Tensor:
-    ball: RigidObject = env.scene[ball_cfg.name]
-    robot: Articulation = env.scene[robot_cfg.name]
-    dist = torch.norm(
-        robot.data.root_pos_w[:, :2] - ball.data.root_pos_w[:, :2], dim=-1
-    )
-    log = env.extras.setdefault("log", {})
-    log["debug/robot_ball_dist"] = dist.mean().item()
-    return torch.clamp(torch.exp(-torch.square(dist - kick_range) / std**2), max=0.655)
-
-
-def one_foot_ground_contact(
-    env: ManagerBasedRLEnv,
-    sensor_cfg: SceneEntityCfg,
     force_threshold: float = 1.0,
 ) -> torch.Tensor:
-    """Reward having 1 foot on the ground."""
-    cs: ContactSensor = env.scene.sensors[sensor_cfg.name]
-    forces = (
-        cs.data.net_forces_w_history[:, :, sensor_cfg.body_ids, :]
-        .norm(dim=-1)
-        .max(dim=1)[0]
-    )
-    return (forces > force_threshold).any(dim=1).float()
+    vel = env.scene["robot"].data.body_link_lin_vel_w[:, _indices(env)[3], :2]
+    return (vel.norm(dim=-1) * _ground(env, force_threshold)).sum(1)
 
+
+#Swing and support leg
+def one_foot_ground_contact(
+    env: ManagerBasedRLEnv,
+    force_threshold: float = 1.0,
+) -> torch.Tensor:
+    grounded = _ground(env, force_threshold)
+    count = grounded.sum(1)
+    single = (count == 1).float()
+    _log(env, left_foot_airborne_fraction=(~grounded[:, 0]).float().mean(),
+         right_foot_airborne_fraction=(~grounded[:, 1]).float().mean(),
+         one_foot_grounded_fraction=single.mean(),
+         both_feet_airborne_fraction=(count == 0).float().mean(),
+         both_feet_grounded_fraction=(count == 2).float().mean())
+    return single
+
+def foot_separation_penalty(
+    env: ManagerBasedRLEnv,
+    min_separation: float = 0.10,
+) -> torch.Tensor:
+    data = env.scene["robot"].data
+    feet = data.body_pos_w[:, _indices(env)[3], :2]
+    left = _axes(data.root_quat_w)[1]
+    separation = ((feet[:, 0] - feet[:, 1]) * left).sum(-1)
+    _log(env, foot_separation_m=separation.mean(),
+         feet_too_close_fraction=(separation < min_separation).float().mean(),
+         feet_crossed_fraction=(separation < 0).float().mean())
+    return (min_separation - separation).relu().square()
+
+def landing_velocity_penalty(
+    env: ManagerBasedRLEnv,
+    height_limit: float = 0.05,
+    speed_limit: float = 0.30,
+    sole_offset: float = 0.035,
+) -> torch.Tensor:
+    d = env.scene["robot"].data
+    ids = _indices(env)[3]
+    w, x, y, z = d.body_quat_w[:, ids].unbind(-1)
+    dx = -sole_offset * 2 * (x*z + w*y)
+    dy = -sole_offset * 2 * (y*z - w*x)
+    dz = -sole_offset * (1 - 2 * (x*x + y*y))
+    height = d.body_pos_w[:, ids, 2] + dz - env.scene.env_origins[:, 2:3]
+    omega = d.body_ang_vel_w[:, ids]
+    vz = d.body_link_lin_vel_w[:, ids, 2] + omega[..., 0]*dy - omega[..., 1]*dx
+    near = height < height_limit
+    _log(env, fast_descent_fraction=(near & (vz < -speed_limit)).any(1).float().mean(),
+         max_near_ground_descent_mps=((-vz).relu() * near).amax())
+    return ((height < height_limit) * (-vz - speed_limit).relu().square()).sum(1)
+
+def _cosine(x: torch.Tensor) -> torch.Tensor:
+    return 0.5 - 0.5 * torch.cos(math.pi * x.clamp(0, 1))
 
 def foot_swing_knee_extend(
     env: ManagerBasedRLEnv,
-    asset_cfg: SceneEntityCfg = SceneEntityCfg(
-        "robot",
-        body_names=[
-            "left_hip_pitch_link", "left_ankle_roll_link",
-            "right_hip_pitch_link", "right_ankle_roll_link",
-        ],
-        preserve_order=True,
-    ),
-    h: float = 0.7874,
-    h_prime: float = 0.80,
-    theta_max_deg: float = 60.0,
-    swing_time: float = 0.8,
-    period: float = 1.2,
-    std: float = 0.15,
-    sensor_cfg: SceneEntityCfg = SceneEntityCfg(
-        "contact_forces",
-        body_names=["left_ankle_roll_link", "right_ankle_roll_link"],
-        preserve_order=True,
-    ),
-    ankle_height_at_rest: float = 0.035,
-    lateral_tolerance: float = 0.025,
+    period: float = 0.60,
+    lift_time: float = 0.25,
+    swing_time: float = 0.40,
+    theta_max_deg: float = 35.0,
+    angle_std_deg: float = 10.0,
+    rest_std: float = 0.25,
+    sole_weight: float = 0.15,
 ) -> torch.Tensor:
-    """Track hip-relative X and Y and ground-relative Z throughout the swing cycle."""
-    robot: Articulation = env.scene[asset_cfg.name]
-    t = env.episode_length_buf.float() * env.step_dt
-    t_cycle = torch.remainder(t, period)
-    theta = kick_swing.swing_theta(env, theta_max_deg, swing_time, period)
+    if not 0 < lift_time < swing_time < period:
+        raise ValueError("Expected 0 < lift_time < swing_time < period")
+    d = env.scene["robot"].data
+    _, hips, knees, feet, _, joints, rows = _indices(env)
+    steps = round(period / env.step_dt)
+    elapsed = (env.episode_length_buf - 1).clamp_min(0)
+    cycle = elapsed // steps
+    phase_step = elapsed % steps + 1
+    t = phase_step.float() * env.step_dt
+    leg = (env.initial_leg + cycle) % 2
+    hip = d.body_pos_w[rows, hips[leg]]
+    knee = d.body_pos_w[rows, knees[leg]]
+    ankle = d.body_pos_w[rows, feet[leg]]
+    up = _up(env)
+    fwd = _axes(d.root_quat_w)[0]
+    forward = torch.cat((fwd, torch.zeros_like(fwd[:, :1])), dim=-1)
+    forward = torch.nn.functional.normalize(forward - (forward*up).sum(-1, True)*up, dim=-1)
 
-    theta_c = math.acos(h / h_prime)
-    phase1 = theta <= theta_c
+    def angle(v: torch.Tensor) -> torch.Tensor:
+        return torch.atan2((v * forward).sum(-1), -(v * up).sum(-1))
 
-    x_target = torch.where(phase1, h * torch.tan(theta), h_prime * torch.sin(theta))
-    # The G1 ankle-roll origin is about 3.5 cm above the floor with a flat foot.
-    # Add the arc's lift to that fixed height so lowering the hip cannot fake lift.
-    z_target = torch.where(
-        phase1,
-        torch.full_like(theta, ankle_height_at_rest),
-        ankle_height_at_rest + h - h_prime * torch.cos(theta),
-    )
+    thigh, shin = angle(knee - hip), angle(ankle - knee)
+    if not hasattr(env, "_lift_start"):
+        env._lift_start = thigh.clone()
+    env._lift_start = torch.where(phase_step == 1, thigh, env._lift_start)
+    peak = math.radians(theta_max_deg)
+    lift = _cosine(t / lift_time)
+    snap = _cosine((t - lift_time) / (swing_time - lift_time))
+    thigh_target = env._lift_start + (peak - env._lift_start) * lift
+    thigh_weight = torch.where(t <= lift_time, 1.0, snap.square())
+    error = (thigh_weight * (thigh - thigh_target).square()
+             + (shin - peak * snap).square()) / (1 + thigh_weight)
+    tracking = torch.exp(-error / math.radians(angle_std_deg)**2)
+    foot_q = d.body_quat_w[rows, feet[leg]]
+    tilt = 2 * foot_q[:, 1:3].square().sum(-1)
+    tracking = tracking - sole_weight * tilt
 
-    body_pos_w = robot.data.body_pos_w[:, asset_cfg.body_ids, :]
-    rel_w = body_pos_w[:, 1::2, :] - body_pos_w[:, ::2, :]
-    yaw_quat = math_utils.yaw_quat(robot.data.root_quat_w)
-    leg_yaw = yaw_quat[:, None, :].expand(-1, rel_w.shape[1], -1)
-    ankle_from_hip = math_utils.quat_apply_inverse(leg_yaw.reshape(-1, 4), rel_w.reshape(-1, 3)).reshape_as(rel_w)
-    lateral_positions = ankle_from_hip[:, :, 1]
-    if not hasattr(env, "swing_start_y"):
-        env.swing_start_y = lateral_positions.clone()
-    else:
-        starting = env.episode_length_buf <= 1
-        env.swing_start_y = torch.where(starting[:, None], lateral_positions, env.swing_start_y)
-
-    idx = torch.arange(env.num_envs, device=env.device)
-    rel_b = ankle_from_hip[idx, env.leg_cmd]
-    ankle_height = body_pos_w[idx, 2 * env.leg_cmd + 1, 2] - env.scene.env_origins[:, 2]
-
-    y_target = env.swing_start_y[idx, env.leg_cmd]
-    y_deviation = (rel_b[:, 1] - y_target).abs()
-    y_excess = (y_deviation - lateral_tolerance).clamp_min(0.0)
-    normalized_error = (
-        ((rel_b[:, 0] - x_target) / std).square()
-        + (y_excess / lateral_tolerance).square()
-        + ((ankle_height - z_target) / std).square()
-    )
-
-    if not hasattr(env, "max_swing_x_actual"):
-        env.max_swing_x_actual = torch.full((env.num_envs,), -1e9, device=env.device)
-        env.max_swing_y_actual = torch.full((env.num_envs,), -1e9, device=env.device)
-        env.max_swing_z_actual = torch.full((env.num_envs,), -1e9, device=env.device)
-        env.max_swing_theta = torch.full((env.num_envs,), -1e9, device=env.device)
-
-    reset_env_ids = env.reset_buf.nonzero(as_tuple=False).squeeze(-1)
-    if len(reset_env_ids) > 0:
-        env.max_swing_x_actual[reset_env_ids] = -1e9
-        env.max_swing_y_actual[reset_env_ids] = -1e9
-        env.max_swing_z_actual[reset_env_ids] = -1e9
-        env.max_swing_theta[reset_env_ids] = -1e9
-    env.max_swing_x_actual = torch.maximum(env.max_swing_x_actual, rel_b[:, 0])
-    env.max_swing_y_actual = torch.maximum(env.max_swing_y_actual, rel_b[:, 1])
-    env.max_swing_z_actual = torch.maximum(env.max_swing_z_actual, ankle_height)
-    env.max_swing_theta = torch.maximum(env.max_swing_theta, theta)
-
-    log = env.extras.setdefault("log", {})
-    cs: ContactSensor = env.scene.sensors[sensor_cfg.name]
-    grounded = (
-        cs.data.net_forces_w_history[:, :, sensor_cfg.body_ids, :]
-        .norm(dim=-1).max(dim=1)[0] > 1.0
-    )
-    airborne = ~grounded
-    active_swing = t_cycle < swing_time
-    commanded_airborne = airborne[idx, env.leg_cmd]
-    log["debug/commanded_left_fraction"] = (env.leg_cmd == 0).float().mean().item()
-    log["debug/left_foot_airborne_fraction"] = airborne[:, 0].float().mean().item()
-    log["debug/right_foot_airborne_fraction"] = airborne[:, 1].float().mean().item()
-    log["debug/commanded_swing_airborne_fraction"] = (
-        (commanded_airborne & active_swing).float().sum()
-        / active_swing.float().sum().clamp(min=1.0)).item()
-    log["debug/swing_theta_deg"] = math.degrees(theta.mean().item())
-    log["debug/swing_x_target"] = x_target.mean().item()
-    log["debug/swing_x_actual"] = rel_b[:, 0].mean().item()
-    log["debug/swing_z_target"] = z_target.mean().item()
-    log["debug/swing_z_actual"] = ankle_height.mean().item()
-    log["debug/swing_y_actual"] = rel_b[:, 1].mean().item()
-    log["debug/swing_y_abs_error"] = y_deviation.mean().item()
-    log["debug/swing_y_outside_tolerance_fraction"] = (y_deviation > lateral_tolerance).float().mean().item()
-    log["debug/swing_x_actual_mean_max"] = env.max_swing_x_actual.mean().item()
-    log["debug/swing_y_actual_mean_max"] = env.max_swing_y_actual.mean().item()
-    log["debug/swing_z_actual_mean_max"] = env.max_swing_z_actual.mean().item()
-    log["debug/swing_theta_mean_max_deg"] = math.degrees(
-        env.max_swing_theta.mean().item()
-    )
-
-    return torch.exp(-normalized_error)
+    joint_ids = joints[leg]
+    diff = d.joint_pos[rows[:, None], joint_ids] - d.default_joint_pos[rows[:, None], joint_ids]
+    ramp = _cosine((t - swing_time) / (period - swing_time))
+    recovery = ramp * torch.exp(-diff.square().mean(-1) / rest_std**2)
+    end = round(swing_time / env.step_dt)
+    active = phase_step <= end
+    airborne = ~_ground(env, 1.0)[rows, leg]
+    _log(env, commanded_left_fraction=(leg == 0).float().mean(),
+         commanded_swing_airborne_fraction=airborne.float().mean())
+    _event_means(env, "swing", active,
+                 thigh_abs_error_deg=(thigh - thigh_target).abs().rad2deg(),
+                 shin_abs_error_deg=(shin - peak * snap).abs().rad2deg(),
+                 sole_tilt_deg=torch.acos((1 - tilt).clamp(-1, 1)).rad2deg())
+    _event_means(env, "extension", phase_step == end,
+                 extension_thigh_deg=thigh.rad2deg(), extension_shin_deg=shin.rad2deg(),
+                 extension_ankle_height_m=ankle[:, 2] - env.scene.env_origins[:, 2])
+    _event_means(env, "recovery", phase_step == steps,
+                 recovery_joint_error_rad=diff.abs().mean(-1),
+                 recovery_airborne_fraction=airborne.float())
+    return torch.where(active, tracking, recovery)
 
 
-# Juggling
+#Ball contact and apex
 def _filtered_contact_force_mag(
-    env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg
+    env: ManagerBasedRLEnv,
+    sensor_cfg: SceneEntityCfg,
 ) -> torch.Tensor:
-    sensor: ContactSensor = env.scene[sensor_cfg.name]
-    forces = sensor.data.force_matrix_w_history  # (N, history, 1, 1, 3)
-    return torch.norm(forces, dim=-1).sum(dim=-1).max(dim=1)[0].squeeze(-1)
-
+    data = env.scene.sensors[sensor_cfg.name].data
+    forces = getattr(data, "force_matrix_w_history", None)
+    if forces is None:
+        forces = data.force_matrix_w
+    return forces.norm(dim=-1).flatten(1).amax(1)
 
 def ball_foot_contact_reward(
     env: ManagerBasedRLEnv,
     left_sensor_cfg: SceneEntityCfg,
     right_sensor_cfg: SceneEntityCfg,
-    min_peak_force: float = 100.0,
-    min_ball_vel_z: float = 3.0,
-    min_kick_interval_s: float = 0.5,
-    robot_cfg: SceneEntityCfg = SceneEntityCfg(
-        "robot",
-        body_names=["left_ankle_roll_link", "right_ankle_roll_link"],
-        preserve_order=True,
-    ),
+    min_peak_force: float = 10.0,
+    min_ball_vel_z: float = 1.0,
+    min_kick_interval_s: float = 0.50,
     require_commanded_leg: bool = False,
 ) -> torch.Tensor:
+    if getattr(env, "_kick_step", None) == env.common_step_counter:
+        return env._kick_valid.float()
+    ball = env.scene["ball"].data
+    vz = ball.root_lin_vel_w[:, 2]
     left_force = _filtered_contact_force_mag(env, left_sensor_cfg)
     right_force = _filtered_contact_force_mag(env, right_sensor_cfg)
-    left_contact = left_force > min_peak_force
-    right_contact = right_force > min_peak_force
-    any_contact = left_contact | right_contact
+    left = left_force > min_peak_force
+    right = right_force > min_peak_force
+    contact = left | right
+    foot = right.long()
+    if not hasattr(env, "_kick_valid"):
+        env.prev_ball_contact = torch.zeros_like(contact)
+        env.last_kick_time = torch.full_like(vz, -1e9)
+        env.prev_kick_foot = torch.full_like(foot, -1)
+        env.ball_prev_vel_z = torch.zeros_like(vz)
+        env._apex_pending = torch.zeros_like(contact)
+        env.last_contact_foot = torch.zeros((env.num_envs, 2), device=env.device)
+        for name in ("contact_count", "left_kick_count", "right_kick_count",
+                     "single_foot_kick_count", "correct_leg_kick_count"):
+            setattr(env, name, torch.zeros_like(vz))
 
-    if not hasattr(env, "prev_ball_contact"):
-        env.prev_ball_contact = torch.zeros(
-            env.num_envs, dtype=torch.bool, device=env.device
-        )
-    new_contact = any_contact & (~env.prev_ball_contact)
-    env.prev_ball_contact = any_contact.clone()
-    current_contact_foot = torch.stack(
-        [left_contact.float(), right_contact.float()], dim=1
-    )
-    if not hasattr(env, "last_contact_foot"):
-        env.last_contact_foot = torch.zeros(
-            (env.num_envs, 2), device=env.device, dtype=torch.float32
-        )
-    env.last_contact_foot = torch.where(
-        any_contact.unsqueeze(-1).expand_as(current_contact_foot),
-        current_contact_foot,
-        env.last_contact_foot,
-    )
-    ball: RigidObject = env.scene["ball"]
-    ball_going_up = ball.data.root_lin_vel_w[:, 2] > min_ball_vel_z
+    now = env.episode_length_buf.float() * env.step_dt
+    ready = now - env.last_kick_time >= min_kick_interval_s - 1e-6
+    valid = (left ^ right) & ~env.prev_ball_contact & ready & (vz > min_ball_vel_z)
+    correct = foot == env.leg_cmd
+    if require_commanded_leg:
+        valid = valid & correct
 
-    t = env.episode_length_buf.float() * env.step_dt
-    if not hasattr(env, "last_kick_time"):
-        env.last_kick_time = torch.full((env.num_envs,), -1e9, device=env.device)
-    refractory_ok = (t - env.last_kick_time) >= min_kick_interval_s
+    new_contact = contact & ~env.prev_ball_contact
+    can_alternate = valid & (env.prev_kick_foot >= 0)
+    env._kick_alt = valid & (env.prev_kick_foot >= 0) & (foot != env.prev_kick_foot)
+    env.prev_kick_foot = torch.where(valid, foot, env.prev_kick_foot)
+    env.prev_ball_contact = contact
+    env.last_kick_time = torch.where(valid, now, env.last_kick_time)
+    env.last_contact_foot = torch.where(valid[:, None], torch.stack((left, right), 1).float(),
+                                        env.last_contact_foot)
+    env.contact_count += valid.float()
+    env.single_foot_kick_count += valid.float()
+    env.left_kick_count += (valid & left).float()
+    env.right_kick_count += (valid & right).float()
+    env.correct_leg_kick_count += (valid & correct).float()
 
-    scored = new_contact & ball_going_up & refractory_ok
-    env.last_kick_time = torch.where(scored, t, env.last_kick_time)
-
-    if not hasattr(env, "contact_count"):
-        env.contact_count = torch.zeros(env.num_envs, device=env.device)
-    env.contact_count += scored.float()
-
-    for name in ("left_kick_count", "right_kick_count", "correct_leg_kick_count", "single_foot_kick_count"):
-        if not hasattr(env, name):
-            setattr(env, name, torch.zeros(env.num_envs, device=env.device))
-    single_scored = scored & (left_contact ^ right_contact)
-    env.left_kick_count += (single_scored & left_contact).float()
-    env.right_kick_count += (single_scored & right_contact).float()
-    env.single_foot_kick_count += single_scored.float()
-    rewarded = scored
-    if require_commanded_leg or hasattr(env, "leg_cmd"):
-        correct_leg = torch.where(env.leg_cmd == 0, left_contact, right_contact)
-        correct_leg_scored = single_scored & correct_leg
-        env.correct_leg_kick_count += correct_leg_scored.float()
-        if require_commanded_leg:
-            rewarded = correct_leg_scored
-
-    log = env.extras.setdefault("log", {})
+    pending = env._apex_pending & (env.contact_count > 0)
+    env._kick_apex = pending & (env.ball_prev_vel_z > 0) & (vz <= 0)
+    env._apex_pending = valid | (pending & ~env._kick_apex)
+    env.ball_prev_vel_z = vz.clone()
+    env._kick_valid = valid
+    _log_kinematics(env)
     peak = torch.maximum(left_force, right_force)
-    contacting = peak > 0.5
-    log["debug/contact_peak_force_max"] = peak.max().item()
-    log["debug/contact_peak_force_mean"] = (
-        peak[contacting].mean().item() if contacting.any() else 0.0
-    )
-    log["debug/new_ball_contacts"] = new_contact.float().sum().item()
-    log["debug/scored_kicks"] = scored.float().sum().item()
-    log["debug/rewarded_kicks"] = rewarded.float().sum().item()
-    log["debug/left_kick_count"] = env.left_kick_count.mean().item()
-    log["debug/right_kick_count"] = env.right_kick_count.mean().item()
-    log["debug/correct_leg_kick_fraction"] = (env.correct_leg_kick_count.sum() / env.single_foot_kick_count.sum().clamp(min=1.0)).item()
-    robot: Articulation = env.scene[robot_cfg.name]
-    ids = robot_cfg.body_ids
-    ankle_pos_w = robot.data.body_pos_w[:, ids, :]  # (N, 2, 3)  [left, right]
-    ankle_quat_w = robot.data.body_quat_w[:, ids, :]  # (N, 2, 4)
+    _log(env, contact_peak_force_max=peak.amax(),
+         new_ball_contacts=new_contact.float().sum(),
+         rewarded_kicks=valid.float().sum(), alt_foot_bonus=env._kick_alt.float().sum(),
+         left_kick_count=env.left_kick_count.mean(), right_kick_count=env.right_kick_count.mean(),
+         valid_apex_count=env._kick_apex.float().sum())
+    _event_means(env, "contacts", new_contact, contact_peak_force_mean=peak,
+                 contact_to_kick_fraction=valid.float(), cooldown_blocked_fraction=(~ready).float())
+    _event_means(env, "alternation", can_alternate, alternate_foot_fraction=env._kick_alt.float())
+    data = env.scene["robot"].data
+    rows = _indices(env)[6]
+    ankle = _indices(env)[3][foot]
+    q = data.body_quat_w[rows, ankle]
+    offset = ball.root_pos_w - data.body_pos_w[rows, ankle]
+    v = 2 * torch.linalg.cross(q[:, 1:], offset)
+    local = offset - q[:, :1] * v + torch.linalg.cross(q[:, 1:], v)
+    _event_means(env, "kicks", valid, correct_leg_kick_fraction=correct.float(),
+                 kick_velocity_z_mps=vz, kick_offset_x=local[:, 0],
+                 kick_offset_y=local[:, 1], kick_offset_z=local[:, 2])
+    env._kick_step = env.common_step_counter
+    _event_means(env, "apex", env._kick_apex,
+                 apex_height_m=ball.root_pos_w[:, 2] - env.scene.env_origins[:, 2],
+                 apex_abs_y_m=_apex_y(env))
+    return valid.float()
 
-    idx = torch.arange(env.num_envs, device=env.device)
-    sel = right_contact.long()  # 0=left, 1=right
-    a_pos = ankle_pos_w[idx, sel]
-    a_quat = ankle_quat_w[idx, sel]
+def _require_kick(env: ManagerBasedRLEnv) -> None:
+    if getattr(env, "_kick_step", None) != env.common_step_counter:
+        raise RuntimeError("Enable ball_foot_contact before alternation and apex terms")
 
-    rel_foot = math_utils.quat_apply_inverse(a_quat, ball.data.root_pos_w - a_pos)
-
-    m = scored & (left_contact ^ right_contact)
-    if m.any():
-        log["debug/kick_offset_x"] = rel_foot[m, 0].mean().item()
-        log["debug/kick_offset_y"] = rel_foot[m, 1].mean().item()
-        log["debug/kick_offset_z"] = rel_foot[m, 2].mean().item()
-        log["debug/kick_offset_n"] = m.float().sum().item()
-
-    return rewarded.float()
-
+def alternate_foot_bonus(env: ManagerBasedRLEnv) -> torch.Tensor:
+    _require_kick(env)
+    return env._kick_alt.float()
 
 def ball_illegal_contact_penalty(
     env: ManagerBasedRLEnv,
     illegal_sensor_cfgs: list[SceneEntityCfg],
     force_threshold: float = 0.1,
 ) -> torch.Tensor:
-    """Penalize ball contact on any non-foot body."""
-    illegal_contact = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
-    log = env.extras.setdefault("log", {})
+    illegal = torch.zeros(env.num_envs, device=env.device, dtype=torch.bool)
     for cfg in illegal_sensor_cfgs:
         force = _filtered_contact_force_mag(env, cfg)
-        log[f"debug/illegal_force_{cfg.name}"] = force.max().item()
-        illegal_contact = illegal_contact | (force > force_threshold)
-    return illegal_contact.float()
-
+        illegal |= force > force_threshold
+        _log(env, **{"illegal_force_" + cfg.name: force.amax()})
+    _log(env, illegal_contact_fraction=illegal.float().mean())
+    return illegal.float()
 
 def apex_height_reward(
     env: ManagerBasedRLEnv,
-    ball_cfg: SceneEntityCfg = SceneEntityCfg("ball"),
-    apex_min: float = 0.5,
-    apex_max: float = 2.0,
+    target_height: float = 0.66,
+    std: float = 0.10,
 ) -> torch.Tensor:
-    ball: RigidObject = env.scene[ball_cfg.name]
-    ball_pos_z = ball.data.root_pos_w[:, 2]
-    ball_vel_z = ball.data.root_lin_vel_w[:, 2]
+    _require_kick(env)
+    height = env.scene["ball"].data.root_pos_w[:, 2] - env.scene.env_origins[:, 2]
+    return env._kick_apex.float() * torch.exp(-((height - target_height) / std).square())
 
-    log = env.extras.setdefault("log", {})
-    log["debug/ball_vel_xy"] = (
-        torch.norm(ball.data.root_lin_vel_w[:, :2], dim=-1).mean().item()
-    )
+def _apex_y(env: ManagerBasedRLEnv) -> torch.Tensor:
+    _require_kick(env)
+    d = env.scene["robot"].data
+    delta = env.scene["ball"].data.root_pos_w[:, :2] - d.root_pos_w[:, :2]
+    return (delta * _axes(d.root_quat_w)[1]).sum(-1).abs()
 
-    if not hasattr(env, "ball_prev_vel_z"):
-        env.ball_prev_vel_z = torch.zeros(env.num_envs, device=env.device)
-    at_apex = (env.ball_prev_vel_z > 0.0) & (ball_vel_z <= 0.0)
-    env.ball_prev_vel_z = ball_vel_z.clone()
-
-    within_bounds = (ball_pos_z >= apex_min) & (ball_pos_z <= apex_max)
-    return (at_apex & within_bounds).float()
-
-
-# Logging
-def log_kinematics(
+def apex_y_reward(
     env: ManagerBasedRLEnv,
-    robot_cfg: SceneEntityCfg = SceneEntityCfg(
-        "robot",
-        body_names=[
-            "left_ankle_roll_link",
-            "right_ankle_roll_link",
-            "left_knee_link",
-            "right_knee_link",
-            "right_hip_pitch_link",
-        ],
-        preserve_order=True,
-    ),
-    ball_cfg: SceneEntityCfg = SceneEntityCfg("ball"),
+    radius: float = 0.085,
+    sigma: float = 0.0241,
 ) -> torch.Tensor:
-    robot: Articulation = env.scene[robot_cfg.name]
-    ids = robot_cfg.body_ids
-    if not getattr(env, "_log_kinematics_order_checked", False):
-        expected = [
-            "left_ankle_roll_link",
-            "right_ankle_roll_link",
-            "left_knee_link",
-            "right_knee_link",
-            "right_hip_pitch_link",
-        ]
-        # resolved = [robot.data.body_names[i] for i in ids]
-        resolved = list(robot_cfg.body_names)
+    y = _apex_y(env)
+    edge = math.exp(-0.5 * (radius / sigma)**2)
+    score = 0.8 * (torch.exp(-0.5 * (y / sigma).square()) - edge) / (1 - edge)
+    return env._kick_apex.float() * score.relu()
 
-        assert resolved == expected, (
-            "log_kinematics body order mismatch — set preserve_order=True on the "
-            f"robot_cfg. expected {expected}, got {resolved}"
-        )
-        env._log_kinematics_order_checked = True
-
-    pos_w = robot.data.body_pos_w[:, ids, :]  # (N, 5, 3)
-    root_to = pos_w - robot.data.root_pos_w.unsqueeze(1)
-    yaw = (
-        math_utils.yaw_quat(robot.data.root_quat_w)
-        .unsqueeze(1)
-        .expand(-1, pos_w.shape[1], -1)
-    )
-    pos_b = math_utils.quat_apply_inverse(yaw, root_to)  # (N, 5, 3)
-
-    log = env.extras.setdefault("log", {})
-
-    channel_names = ["left_foot", "right_foot", "left_knee", "right_knee"]
-    for i, nm in enumerate(channel_names):
-        log[f"debug/{nm}_x"] = pos_b[:, i, 0].mean().item()
-        log[f"debug/{nm}_y"] = pos_b[:, i, 1].mean().item()
-        log[f"debug/{nm}_z"] = pos_b[:, i, 2].mean().item()
-    log["debug/hip_z"] = pos_w[:, 4, 2].mean().item()
-
-    ball: RigidObject = env.scene[ball_cfg.name]
-    rel = ball.data.root_pos_w - robot.data.root_pos_w
-    ball_b = math_utils.quat_apply_inverse(
-        math_utils.yaw_quat(robot.data.root_quat_w), rel
-    )
-    log["debug/ball_x"] = ball_b[:, 0].mean().item()
-    log["debug/ball_y"] = ball_b[:, 1].mean().item()
-    log["debug/ball_z"] = ball_b[:, 2].mean().item()
-
-    return torch.zeros(env.num_envs, device=env.device)
-
-
-def _peak_contact_vec(env, sensor_cfg):
-    """(force_vec_at_peak (N,3), peak_mag (N,)) for a single-body ball-filtered sensor."""
-    f = env.scene[sensor_cfg.name].data.force_matrix_w_history  # (N, hist, 1, 1, 3)
-    f = f[:, :, 0, 0, :]  # (N, hist, 3)
-    mag = f.norm(dim=-1)  # (N, hist)
-    peak_mag, idx = mag.max(dim=1)  # (N,), (N,)
-    vec = f[torch.arange(f.shape[0], device=f.device), idx]  # (N, 3) force at peak step
-    return vec, peak_mag
-
-
-def ball_xy_force_penalty(
+def apex_y_penalty(
     env: ManagerBasedRLEnv,
-    sensor_cfgs: list[SceneEntityCfg],
-    force_threshold: float = 0.1,
-    lateral_force_tolerance: float | None = None,
+    radius: float = 0.085,
 ) -> torch.Tensor:
-    """Penalize horizontal contact force, with an optional Y-only deadband."""
-    total = torch.zeros(env.num_envs, device=env.device)
+    return env._kick_apex.float() * (_apex_y(env) - radius).relu().square()
 
-    for cfg in sensor_cfgs:
-        vec, mag = _peak_contact_vec(env, cfg)
-        if lateral_force_tolerance is None:
-            force = vec[:, :2].norm(dim=-1)
-        else:
-            force = (vec[:, 1].abs() - lateral_force_tolerance).clamp_min(0.0)
-
-        fraction = force / (mag + 1e-6)
-        total += torch.where(
-            mag > force_threshold, fraction, torch.zeros_like(fraction)
-        )
-
-    env.extras.setdefault("log", {})["debug/ball_xy_force_frac"] = total.mean().item()
-    return total
-
-
-def track_ball_vel_xy_exp(
+def ball_robot_dist_penalty(
     env: ManagerBasedRLEnv,
-    std: float = 0.5,
-    ball_cfg: SceneEntityCfg = SceneEntityCfg("ball"),
-    lateral_speed_tolerance: float | None = None,
+    allowed_distance: float = 0.50,
 ) -> torch.Tensor:
-    """Reward low horizontal speed, with an optional Y-only deadband."""
-    ball = env.scene[ball_cfg.name]
-    vel_xy = ball.data.root_lin_vel_w[:, :2]
-    speed_xy = vel_xy.norm(dim=-1)
-
-    if lateral_speed_tolerance is None:
-        error = speed_xy.square()
-    else:
-        excess_y = (vel_xy[:, 1].abs() - lateral_speed_tolerance).clamp_min(0.0)
-        error = excess_y.square()
-
-    env.extras.setdefault("log", {})["debug/ball_vel_xy_mag"] = speed_xy.mean().item()
-    return torch.exp(-error / std**2)
-
-
-def track_ball_pos_xy_exp(
-    env: ManagerBasedRLEnv,
-    std: float = 0.5,
-    reach: float = 0.0,
-    ball_cfg: SceneEntityCfg = SceneEntityCfg("ball"),
-) -> torch.Tensor:
-    """Reward the ball staying near its spawn anchor."""
-    ball: RigidObject = env.scene[ball_cfg.name]
-    anchor = getattr(env, "ball_anchor_xy", None)
-    if anchor is None:
-        return torch.ones(env.num_envs, device=env.device)
-    d = torch.norm(ball.data.root_pos_w[:, :2] - anchor, dim=1)
-    excess = torch.clamp(d - reach, min=0.0)
-    env.extras.setdefault("log", {})["debug/ball_pos_xy_drift"] = d.mean().item()
-    return torch.exp(-torch.square(excess) / std**2)
-
-
-def alternate_foot_bonus(env: ManagerBasedRLEnv) -> torch.Tensor:
-    """+1 when a scored kick uses a different foot than the previous scored kick."""
-    n, dev = env.num_envs, env.device
-    if not hasattr(env, "contact_count") or not hasattr(env, "last_contact_foot"):
-        return torch.zeros(n, device=dev)
-    if not hasattr(env, "prev_contact_count"):
-        env.prev_contact_count = env.contact_count.clone()
-        env.prev_kick_foot = torch.full((n,), -1, dtype=torch.long, device=dev)
-
-    scored_now = env.contact_count > env.prev_contact_count
-    env.prev_contact_count = env.contact_count.clone()
-
-    lcf = env.last_contact_foot
-    single = lcf.sum(dim=1) == 1.0
-    cur_foot = torch.where(
-        single, lcf.argmax(dim=1), torch.full((n,), -1, dtype=torch.long, device=dev)
-    )
-    valid = scored_now & single & (env.prev_kick_foot >= 0)
-    alt = valid & (cur_foot != env.prev_kick_foot)
-
-    upd = scored_now & single
-    env.prev_kick_foot = torch.where(upd, cur_foot, env.prev_kick_foot)
-
-    env.extras.setdefault("log", {})["debug/alt_foot_bonus"] = alt.float().sum().item()
-    return alt.float()
+    delta = env.scene["ball"].data.root_pos_w[:, :2] - env.scene["robot"].data.root_pos_w[:, :2]
+    return (delta.norm(dim=-1) - allowed_distance).relu().square()

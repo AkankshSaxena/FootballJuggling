@@ -1,513 +1,604 @@
-Every stage is a **fresh WandB run and a fresh checkpoint lineage**. 
-Weights transfer across stages with - 
-    ./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py \
-    --task Isaac-Velocity-Kick-G1-v0 \
-    --num_envs 4096 \
-    --headless \
-    --logger wandb \
-    --resume \
-    --load_run <run_folder> \
-    --checkpoint <model.pt>
+**Stage map**
 
-## Stage 1 — Learning to Swing the Leg
+Stage    Ball contact    X motion          Y motion        Lower limit
+1        Off             Follows robot     Delayed cue     0.22 m
+2.1–2.3  On              Follows robot     Timed transfer  0.22 m
+3.1      On              Fixed rail        Timed transfer  0.22 m
+3.2      On              Fixed rail        Timed transfer  Ground
+3.3      On              Fixed rail        Free            Ground
+3.4      On              Free              Free            Ground
+4        On              Free              Free            Ground + radius test
+
+**Common settings**
+
+- 4,096 environments, 2 m grid spacing, plane terrain, 25 s per episode.
+  Physics 0.005 s, decimation 4, policy 0.020 s, 1,250 actions per episode.
+- 29 joint position targets. Default pose plus 0.5 times the policy action.
+- PPO uses 32 steps per environment, 131,072 samples per full rollout,
+  5 epochs, 4 minibatches, ELU networks of 512 / 256 / 128 for both heads.
+  Initial standard deviation 1.0, adaptive LR 0.001, KL target 0.01,
+  clip 0.2, entropy 0.008, gamma 0.99, lambda 0.95, gradient cap 1.
+  Default 5,000 iterations, checkpoint interval 50. Review entropy manually.
+- Robot startup friction 0.3–1.0, dynamic capped at static, restitution 0,
+  additive torso mass -1 to +3 kg. Reset XY +/-0.5 m, yaw +/-3.14 rad,
+  default joint positions and velocity noise +/-1 rad/s. Robot-only gravity
+  tilt up to 2 degrees. Push every 5 s adds +/-0.5 m/s on each XY axis.
+- Ball default mass 0.45 kg, radius 0.12 m, restitution 0.8, zero friction,
+  linear/angular damping 0.1/10. S2.1+ startup mass 0.40–0.46 kg, friction
+  0.2–0.6, restitution 0.65–0.85. Radius remains fixed until S4.
+
+**Observations**
+
+Actor input                     Width    Scale    Uniform noise before scaling
+Base angular velocity              3      0.2     +/-0.2
+Projected effective gravity        3      1       +/-0.05
+Relative joint positions          29      1       +/-0.01
+Joint velocities                  29      0.05    +/-1.5
+Previous action                   29      1       None
+Ball position in base frame        3      1       +/-2% of range per axis
+Relative ball velocity             3      1       None, simulator input
+Both ankle positions               6      1       None, left then right
+Swing phase                        1      1       Zero from S2.1
+Total                            106              Single frame
+
+Critic uses the clean signals plus base linear velocity (3) and latest
+valid foot (2), for 111 values. No explicit leg command goes to the actor.
+
+**How the rewards work**
+
+- Stability. Torso pitch and roll have 10 and 5 degree tolerances relative
+  to effective gravity. Excess angles in radians are squared. Other costs
+  cover action changes, vertical base speed, ankle soft limits, sliding
+  and deviation of hip roll/yaw, arms and waist from the default pose.
+- Support. Subtract filtered ball force from upward ankle force. Exactly
+  one foot above 1 N earns credit. Signed left-minus-right separation
+  below 0.10 m incurs squared shortfall. Crossing increases the cost.
+- Swing. Angles use hip-to-knee and knee-to-ankle vectors from downward
+  effective gravity. Lift the thigh to 35 degrees over 0.25 s with cosine
+  interpolation. Keep the shin vertical. Extend it to 35 degrees by 0.40 s.
+  Thigh tracking relaxes and ramps back during extension. Angular width
+  10 degrees, sole tilt coefficient 0.15. At 50 Hz the 0.25 s target lies
+  between control samples. Peak extension is exactly step 20.
+- Recovery. Steps 21–30 ramp the default-joint reward by cosine, width
+  0.25 rad. No downward path. Below 0.05 m, square excess descent speed
+  above 0.30 m/s. Sole centre is approximated 0.035 m below each ankle.
+- Contact. A new single-foot filtered force above threshold must coincide
+  with upward ball speed above threshold and at least 0.50 s since the last
+  valid kick. Six sensor history samples. A two-foot hit cannot score.
+  Listed non-foot sensors above 0.1 N incur a separate illegal contact cost.
+- Apex. A valid kick arms one positive-to-nonpositive vertical velocity
+  crossing. Height score exp(-((z - 0.66) / 0.10)^2), measured from ground.
+  Y is the ball's signed distance from the current sagittal plane.
+  The shifted Gaussian peaks at 0.8, gives about 0.2 at 0.04 m and reaches
+  zero at 0.085 m (sigma 0.0241 m). Outside, cost = (abs(Y) - 0.085)^2.
+- Proximity. Cost = max(0, horizontal robot-ball distance - 0.50)^2.
+- Contact must precede alternation and apex terms and have nonzero weight.
+  Zero below means disabled or commented. Weights are configuration values.
+  Separation, landing and both lateral apex weights are provisional.
+  Debug scalars come from active terms. Sparse event means use a one-second
+  exponential time constant. Per-step event counts sum across environments.
+
+---
+
+## Stage 1 — Learn the swing and recover
 
 **Environment:**
-- Ball spawned at `(0, 0, 3.0)` m — 3 m above the robot, directly overhead and
-  physically unreachable. Present in the observation vector (deliberately,
-  to avoid an observation-space change later) but involved in no contact.
-- No ball-constraint event active — nothing to constrain yet.
-- `episode_length_s = 25.0`, `decimation = 4`, `sim.dt = 0.005` (all constant
-  for the rest of the project).
-- Objective: pure single-support balance plus the shaped, physically-derived
-  two-phase kicking-swing trajectory (`foot_swing_knee_extend`, weight 4.0) —
-  hip-pitch extension into a rigid-leg circular arc — with no ball involved.
+
+- Keep collision_enabled=False. Leave ball_properties, ball_radius,
+  ball_on_ground and the entire ball reward group commented out.
+- Enable swing_phase for policy and critic. Set stage_one=True, pin_x=True,
+  pin_y=True, follow_robot_x=True, follow_robot_y=True, artificial_floor=True.
+- The visible ball starts at (0.37, +/-0.085, 0.22) m relative to the
+  robot's heading and local ground. Initial leg is sampled per reset.
+- The cue waits 0.50 s, transfers over 0.50 s and holds for 0.10 s.
+  The first opposite-side extension occurs at 1.00 s.
 
 **Rewards:**
+
 ```
-+-----------------------------------------------+
-|              Active Reward Terms               |
-+-------+------------------------------+--------+
-| Index | Name                         | Weight |
-+-------+------------------------------+--------+
-|   0   | termination_penalty          | -100.0 |
-|   1   | orientation_penalty          |   -1.0 |
-|   2   | action_rate_l2               |  -0.01 |
-|   3   | lin_vel_z_l2                 |   -1.5 |
-|   4   | dof_pos_limits               |   -1.0 |
-|   5   | joint_deviation_hip          |   -0.2 |
-|   6   | joint_deviation_arms         |   -0.1 |
-|   7   | joint_deviation_torso        |   -0.1 |
-|   8   | feet_slide                   |  -0.35 |
-|   9   | track_ang_vel_z              |    1.0 |
-|   10  | track_lin_vel_xy             |    1.0 |
-|   11  | ball_robot_dist              |    0.0 |
-|   12  | one_foot_ground_contact      |    0.5 |
-|   13  | foot_swing_knee_extend       |    4.0 |
-|   14  | ball_foot_contact            |    0.0 |
-|   15  | ball_illegal_contact_penalty |    0.0 |
-|   16  | apex_height                  |    0.0 |
-|   17  | log_kinematics               |    1.0 |
-|   18  | ball_xy_force_penalty        |    0.0 |
-|   19  | track_ball_vel_xy            |    0.0 |
-|   20  | track_ball_pos_xy            |    0.0 |
-|   21  | alternate_foot_bonus         |    0.0 |
-+-------+------------------------------+--------+
++-------+--------------------------------+----------+
+| Index | Name                           |   Weight |
++-------+--------------------------------+----------+
+|     0 | termination_penalty            |   -100.0 |
+|     1 | orientation_penalty            |     -1.0 |
+|     2 | action_rate_l2                 |    -0.01 |
+|     3 | lin_vel_z_l2                   |     -1.5 |
+|     4 | dof_pos_limits                 |     -1.0 |
+|     5 | joint_deviation_hip            |     -0.2 |
+|     6 | joint_deviation_arms           |     -0.1 |
+|     7 | joint_deviation_torso          |     -0.1 |
+|     8 | feet_slide                     |    -0.35 |
+|     9 | one_foot_ground_contact        |      0.5 |
+|    10 | foot_separation                |    -50.0 |
+|    11 | landing_velocity               |     -1.0 |
+|    12 | foot_swing_knee_extend         |      4.0 |
+|    13 | ball_foot_contact              |      0.0 |
+|    14 | ball_illegal_contact_penalty   |      0.0 |
+|    15 | apex_height                    |      0.0 |
+|    16 | alternate_foot_bonus           |      0.0 |
+|    17 | ball_robot_dist                |      0.0 |
+|    18 | apex_y                         |      0.0 |
+|    19 | apex_y_outside                 |      0.0 |
++-------+--------------------------------+----------+
 ```
 
 **Transition gate:**
-```
-success rate  - 99% in 100 iterations
-success metrics -
-    - clean, repeatable swing motion, no falls
-    - orientation / torso height stay in bounds for the full episode
-    - episodes terminate on timeout, not on failure
-```
+
+Compare both starting sides. Look for repeated single support and similar
+left/right lift rates. Inspect extension_thigh_deg and extension_shin_deg
+near 35 degrees. Check crossings and fast descents before adding impact.
+A timeout alone cannot distinguish standing still from a correct swing.
 
 **Terminations:**
+
 ```
-robot_falls          - torso height < 0.3 m
-time_out              - episode length ≥ 25 s
-robot_out_of_bounds  - robot–ball XY distance > 3 m
+robot_falls          Root height below 0.20 m above local ground.
+time_out             25 s or 1,250 policy steps.
+robot_out_of_bounds  Horizontal distance greater than 3 m.
+ball_on_ground       Disabled while the artificial floor is active.
 ```
 
 ---
 
-## Stage 2.1 — Exploring Ball Contact (loose gate, swing reward still on)
+## Stage 2.1 — Discover valid contact
 
 **Environment:**
-- Ball moved onto the foot's swing arc: `reset_ball(distance_offset=0.65,
-  lateral_offset=0.085, height_offset=0.25)`.
-- `constrain_ball_to_z_axis` activated for the first time: `min_height≈0.25`,
-  `follow_robot=True`, `pin_x=True`, `pin_y=True` — the ball's XY position
-  rides with the robot every step; only Z (bounce off the rail floor) is
-  free. This is what makes first contact discoverable at all.
-- Kick-detection gate deliberately loose — tuned to register the *first*
-  accidental touch, not to reject dragging yet: `min_peak_force=10 N`,
-  `min_ball_vel_z=0.5 m/s`, `min_kick_interval_s=0.5 s`.
-- Swing-shaping reward still active, reduced from Stage 1 (4.0 → 1.0)
+
+- Enable ball collisions and uncomment ball_properties at startup.
+  Keep the radius fixed at 0.12 m. Keep the artificial floor and both pins.
+- Set stage_one=False. Set enabled=False in BOTH swing_phase entries.
+  The phase slot now returns zero. Explicit leg commands stay internal.
+- Use contact_time=0.40 and period=0.60. Keep the ball on the initial
+  side until the first strike. Transfer continuously at about 0.283 m/s.
+- Enable ball_foot_contact first, then ball_illegal_contact_penalty.
+  Start at 10 N, 0.5 m/s and 0.50 s cooldown. Either foot may score.
+  Reduce the swing weight to 1.0.
 
 **Rewards:**
+
 ```
-+-----------------------------------------------+
-|              Active Reward Terms               |
-+-------+------------------------------+--------+
-| Index | Name                         | Weight |
-+-------+------------------------------+--------+
-|   0   | termination_penalty          | -100.0 |
-|   1   | orientation_penalty          |   -1.0 |
-|   2   | action_rate_l2               |  -0.01 |
-|   3   | lin_vel_z_l2                 |   -1.5 |
-|   4   | dof_pos_limits               |   -1.0 |
-|   5   | joint_deviation_hip          |   -0.2 |
-|   6   | joint_deviation_arms         |   -0.1 |
-|   7   | joint_deviation_torso        |   -0.1 |
-|   8   | feet_slide                   |  -0.35 |
-|   9   | track_ang_vel_z              |    1.0 |
-|   10  | track_lin_vel_xy             |    1.0 |
-|   11  | ball_robot_dist              |    0.0 |
-|   12  | one_foot_ground_contact      |    0.5 |
-|   13  | foot_swing_knee_extend       |    1.0 |
-|   14  | ball_foot_contact            |   40.0 |
-|   15  | ball_illegal_contact_penalty |  -10.0 |
-|   16  | apex_height                  |   40.0 |
-|   17  | log_kinematics               |    1.0 |
-|   18  | ball_xy_force_penalty        |    0.0 |
-|   19  | track_ball_vel_xy            |    0.0 |
-|   20  | track_ball_pos_xy            |    0.0 |
-|   21  | alternate_foot_bonus         |    0.0 |
-+-------+------------------------------+--------+
++-------+--------------------------------+----------+
+| Index | Name                           |   Weight |
++-------+--------------------------------+----------+
+|     0 | termination_penalty            |   -100.0 |
+|     1 | orientation_penalty            |     -1.0 |
+|     2 | action_rate_l2                 |    -0.01 |
+|     3 | lin_vel_z_l2                   |     -1.5 |
+|     4 | dof_pos_limits                 |     -1.0 |
+|     5 | joint_deviation_hip            |     -0.2 |
+|     6 | joint_deviation_arms           |     -0.1 |
+|     7 | joint_deviation_torso          |     -0.1 |
+|     8 | feet_slide                     |    -0.35 |
+|     9 | one_foot_ground_contact        |      0.5 |
+|    10 | foot_separation                |    -50.0 |
+|    11 | landing_velocity               |     -1.0 |
+|    12 | foot_swing_knee_extend         |      1.0 |
+|    13 | ball_foot_contact              |     40.0 |
+|    14 | ball_illegal_contact_penalty   |    -15.0 |
+|    15 | apex_height                    |      0.0 |
+|    16 | alternate_foot_bonus           |      0.0 |
+|    17 | ball_robot_dist                |      0.0 |
+|    18 | apex_y                         |      0.0 |
+|    19 | apex_y_outside                 |      0.0 |
++-------+--------------------------------+----------+
 ```
 
 **Transition gate:**
-```
-success rate  - 97% in 100 iterations
-success metrics -
-    - >5 scored kicks per episode
-    - apex_height firing in-band, consistently
-    - no falls, orientation in bounds, episodes end on timeout
-```
+
+Compare new_ball_contacts with rewarded_kicks and inspect both feet.
+Look for discrete launches with visible separation. A foot resting under
+the ball or relying on the floor to lift it is a reason to stay here.
 
 **Terminations:**
+
 ```
-robot_falls          - torso height < 0.3 m
-time_out              - episode length ≥ 25 s
-robot_out_of_bounds  - robot–ball XY distance > 3 m
+robot_falls          Root height below 0.20 m above local ground.
+time_out             25 s or 1,250 policy steps.
+robot_out_of_bounds  Horizontal distance greater than 3 m.
+ball_on_ground       Disabled while the artificial floor is active.
 ```
 
 ---
 
-## Stage 2.2 — Kicking to Apex Height (tightened gate, swing reward off)
+## Stage 2.2 — Hit the target height with the requested foot
 
 **Environment:**
-- Same rail/ball placement as 2.1 (`min_height≈0.25`, `follow_robot=True`,
-  `pin_x=True`, `pin_y=True`).
-- Kick-detection gate hardened sharply — this is the point where "touch"
-  stops counting as "kick": `min_peak_force` 10 → 100 N, `min_ball_vel_z`
-  0.5 → 4 m/s, `min_kick_interval_s` 0.5 → 0.8 s.
-- Swing-shaping reward annealed fully off (1.0 → 0.0). The policy must now
-  hold the swing motion it already learned without the dense shaping term;
-  contact and apex rewards are raised to fill the gap.
+
+- Set swing weight to 0.0. Keep the same rail and floor.
+- Set require_commanded_leg=True. The internal command alternates every
+  0.60 s. It does not appear in the actor observation.
+- Set contact weight to 80 and uncomment apex_height at 50.
+- The old tighter force gate was 100 N. Treat it as a tuning candidate.
+  Inspect measured force before raising 10 N. Leave the upward threshold
+  configurable. The old 4 m/s threshold exceeds the nominal 2.94 m/s.
 
 **Rewards:**
+
 ```
-+-----------------------------------------------+
-|              Active Reward Terms               |
-+-------+------------------------------+--------+
-| Index | Name                         | Weight |
-+-------+------------------------------+--------+
-|   0   | termination_penalty          | -100.0 |
-|   1   | orientation_penalty          |   -1.0 |
-|   2   | action_rate_l2               |  -0.01 |
-|   3   | lin_vel_z_l2                 |   -1.5 |
-|   4   | dof_pos_limits               |   -1.0 |
-|   5   | joint_deviation_hip          |   -0.2 |
-|   6   | joint_deviation_arms         |   -0.1 |
-|   7   | joint_deviation_torso        |   -0.1 |
-|   8   | feet_slide                   |  -0.35 |
-|   9   | track_ang_vel_z              |    1.0 |
-|   10  | track_lin_vel_xy             |    1.0 |
-|   11  | ball_robot_dist              |    0.0 |
-|   12  | one_foot_ground_contact      |    0.5 |
-|   13  | foot_swing_knee_extend       |    0.0 |
-|   14  | ball_foot_contact            |   80.0 |
-|   15  | ball_illegal_contact_penalty |  -15.0 |
-|   16  | apex_height                  |   50.0 |
-|   17  | log_kinematics               |    1.0 |
-|   18  | ball_xy_force_penalty        |    0.0 |
-|   19  | track_ball_vel_xy            |    0.0 |
-|   20  | track_ball_pos_xy            |    0.0 |
-|   21  | alternate_foot_bonus         |    0.0 |
-+-------+------------------------------+--------+
++-------+--------------------------------+----------+
+| Index | Name                           |   Weight |
++-------+--------------------------------+----------+
+|     0 | termination_penalty            |   -100.0 |
+|     1 | orientation_penalty            |     -1.0 |
+|     2 | action_rate_l2                 |    -0.01 |
+|     3 | lin_vel_z_l2                   |     -1.5 |
+|     4 | dof_pos_limits                 |     -1.0 |
+|     5 | joint_deviation_hip            |     -0.2 |
+|     6 | joint_deviation_arms           |     -0.1 |
+|     7 | joint_deviation_torso          |     -0.1 |
+|     8 | feet_slide                     |    -0.35 |
+|     9 | one_foot_ground_contact        |      0.5 |
+|    10 | foot_separation                |    -50.0 |
+|    11 | landing_velocity               |     -1.0 |
+|    12 | foot_swing_knee_extend         |      0.0 |
+|    13 | ball_foot_contact              |     80.0 |
+|    14 | ball_illegal_contact_penalty   |    -15.0 |
+|    15 | apex_height                    |     50.0 |
+|    16 | alternate_foot_bonus           |      0.0 |
+|    17 | ball_robot_dist                |      0.0 |
+|    18 | apex_y                         |      0.0 |
+|    19 | apex_y_outside                 |      0.0 |
++-------+--------------------------------+----------+
 ```
 
 **Transition gate:**
-```
-success rate  - 97% in 100 iterations
-success metrics -
-    - >5 scored kicks per episode, under the tightened contact gate
-    - apex_height firing in-band, consistently
-    - no falls, orientation in bounds, episodes end on timeout
-```
+
+Inspect kick_velocity_z_mps, valid_apex_count and apex_height_m.
+Verify several left and right launches near 0.66 m. The correct-leg
+fraction is automatically 1 for accepted kicks under this gate.
+Compare rejected contacts and video to detect wrong-foot attempts.
 
 **Terminations:**
+
 ```
-robot_falls          - torso height < 0.3 m
-time_out              - episode length ≥ 25 s
-robot_out_of_bounds  - robot–ball XY distance > 3 m
+robot_falls          Root height below 0.20 m above local ground.
+time_out             25 s or 1,250 policy steps.
+robot_out_of_bounds  Horizontal distance greater than 3 m.
+ball_on_ground       Disabled while the artificial floor is active.
 ```
 
 ---
 
-## Stage 2.3 — Adjusting to the Ball (rail no longer follows the robot)
+## Stage 2.3 — Link alternating kicks
 
 **Environment:**
-- Same Z-constrained rail, but `follow_robot=False` — the ball's XY anchor is
-  now fixed in world space at reset instead of being re-centered on the
-  robot every step. The robot must now hold its own position relative to an
-  independent anchor, rather than have the ball chase it.
-- Kick-detection gate relaxed slightly from 2.2's peak, settling at the
-  values used for the rest of the project: `min_peak_force` 100 → 75 N,
-  `min_ball_vel_z` 4 → 3 m/s, `min_kick_interval_s` unchanged at 0.8 s.
-- `ball_robot_dist` standoff reward switched on for the first time
-  (0.0 → 0.1) — the first shaping toward a self-chosen standing distance,
-  needed now that the ball no longer follows the robot.
-- Contact and apex weights raised to their final values (120.0 / 80.0);
-  illegal-contact penalty already at −15.0 from 2.2.
+
+- Set require_commanded_leg=False. Keep both horizontal pins, both
+  follow flags and the artificial floor enabled.
+- Increase contact to 120 and apex to 80. Enable alternate_foot_bonus
+  at 150 and ball_robot_dist at -0.10 as a starting schedule.
+- The first valid kick establishes a previous foot. Only an opposite
+  valid kick earns the bonus. A same-foot kick can still earn contact.
+- The scripted rail still supplies lateral movement. Leave both apex Y
+  terms disabled while the environment controls that motion.
 
 **Rewards:**
+
 ```
-+-----------------------------------------------+
-|              Active Reward Terms               |
-+-------+------------------------------+--------+
-| Index | Name                         | Weight |
-+-------+------------------------------+--------+
-|   0   | termination_penalty          | -100.0 |
-|   1   | orientation_penalty          |   -1.0 |
-|   2   | action_rate_l2               |  -0.01 |
-|   3   | lin_vel_z_l2                 |   -1.5 |
-|   4   | dof_pos_limits               |   -1.0 |
-|   5   | joint_deviation_hip          |   -0.2 |
-|   6   | joint_deviation_arms         |   -0.1 |
-|   7   | joint_deviation_torso        |   -0.1 |
-|   8   | feet_slide                   |  -0.35 |
-|   9   | track_ang_vel_z              |    1.0 |
-|   10  | track_lin_vel_xy             |    1.0 |
-|   11  | ball_robot_dist              |    0.1 |
-|   12  | one_foot_ground_contact      |    0.5 |
-|   13  | foot_swing_knee_extend       |    0.0 |
-|   14  | ball_foot_contact            |  120.0 |
-|   15  | ball_illegal_contact_penalty |  -15.0 |
-|   16  | apex_height                  |   80.0 |
-|   17  | log_kinematics               |    1.0 |
-|   18  | ball_xy_force_penalty        |    0.0 |
-|   19  | track_ball_vel_xy            |    0.0 |
-|   20  | track_ball_pos_xy            |    0.0 |
-|   21  | alternate_foot_bonus         |    0.0 |
-+-------+------------------------------+--------+
++-------+--------------------------------+----------+
+| Index | Name                           |   Weight |
++-------+--------------------------------+----------+
+|     0 | termination_penalty            |   -100.0 |
+|     1 | orientation_penalty            |     -1.0 |
+|     2 | action_rate_l2                 |    -0.01 |
+|     3 | lin_vel_z_l2                   |     -1.5 |
+|     4 | dof_pos_limits                 |     -1.0 |
+|     5 | joint_deviation_hip            |     -0.2 |
+|     6 | joint_deviation_arms           |     -0.1 |
+|     7 | joint_deviation_torso          |     -0.1 |
+|     8 | feet_slide                     |    -0.35 |
+|     9 | one_foot_ground_contact        |      0.5 |
+|    10 | foot_separation                |    -50.0 |
+|    11 | landing_velocity               |     -1.0 |
+|    12 | foot_swing_knee_extend         |      0.0 |
+|    13 | ball_foot_contact              |    120.0 |
+|    14 | ball_illegal_contact_penalty   |    -15.0 |
+|    15 | apex_height                    |     80.0 |
+|    16 | alternate_foot_bonus           |    150.0 |
+|    17 | ball_robot_dist                |     -0.1 |
+|    18 | apex_y                         |      0.0 |
+|    19 | apex_y_outside                 |      0.0 |
++-------+--------------------------------+----------+
 ```
 
 **Transition gate:**
-```
-success rate  - 97% in 100 iterations
-success metrics -
-    - >5 scored kicks per episode
-    - apex_height firing in-band, consistently
-    - robot self-stations near the (now-independent) ball anchor
-    - no falls, orientation in bounds, episodes end on timeout
-```
+
+Compare alternate_foot_fraction with the actual number of kicks.
+A high ratio from one eligible pair is weak evidence. Review full episodes
+for repeated alternation and recovery after a missed contact.
 
 **Terminations:**
+
 ```
-robot_falls          - torso height < 0.3 m
-time_out              - episode length ≥ 25 s
-robot_out_of_bounds  - robot–ball XY distance > 3 m
+robot_falls          Root height below 0.20 m above local ground.
+time_out             25 s or 1,250 policy steps.
+robot_out_of_bounds  Horizontal distance greater than 3 m.
+ball_on_ground       Disabled while the artificial floor is active.
 ```
 
 ---
 
-## Stage 3.1 — Keeping the Ball Aloft (Z constraint removed)
+## Stage 3.1 — Hold the fore-aft rail fixed
 
 **Environment:**
-- Rail floor removed: `min_height` 0.25 → 0.0 — the ball is no longer held
-  at swing height by a floor; it free-falls under real gravity from a
-  raised drop spawn (`height_offset` 0.25 → 2.0 m). `pin_x=True` and
-  `pin_y=True` remain — only vertical motion is free.
-- **`ball_on_ground` termination introduced** (`ball_on_ground_timeout`,
-  `ground_height=0.15`) — needed for the first time now that the ball can
-  actually reach the ground. `delay_s` starts generous (≈2.0 s) and is
-  annealed down over the stage toward the tightened value used from here on.
-- `ball_xy_force_penalty`, `track_ball_vel_xy`, `track_ball_pos_xy` switched
-  on for the first time (0.0 → −2.0 / 1.0 / 1.0). X and Y are still pinned
-  at this point, so these terms start the drift-suppression reward surface
-  ahead of actually releasing those axes in 3.2/3.3.
-- `ball_robot_dist` held at 0.1, unchanged from 2.3.
+
+- Set follow_robot_x=False. Leave pin_x=True, pin_y=True and
+  follow_robot_y=True. Keep artificial_floor=True.
+- X is measured along the robot's reset heading. Y follows the current
+  robot position and heading. A sideways step moves the lateral target.
+- Near a quarter-turn, the axes become nearly parallel. The rail correction
+  is damped in that region. Inspect large yaw changes explicitly.
 
 **Rewards:**
+
 ```
-+-----------------------------------------------+
-|              Active Reward Terms               |
-+-------+------------------------------+--------+
-| Index | Name                         | Weight |
-+-------+------------------------------+--------+
-|   0   | termination_penalty          | -100.0 |
-|   1   | orientation_penalty          |   -1.0 |
-|   2   | action_rate_l2               |  -0.01 |
-|   3   | lin_vel_z_l2                 |   -1.5 |
-|   4   | dof_pos_limits               |   -1.0 |
-|   5   | joint_deviation_hip          |   -0.2 |
-|   6   | joint_deviation_arms         |   -0.1 |
-|   7   | joint_deviation_torso        |   -0.1 |
-|   8   | feet_slide                   |  -0.35 |
-|   9   | track_ang_vel_z              |    1.0 |
-|   10  | track_lin_vel_xy             |    1.0 |
-|   11  | ball_robot_dist              |    0.1 |
-|   12  | one_foot_ground_contact      |    0.5 |
-|   13  | foot_swing_knee_extend       |    0.0 |
-|   14  | ball_foot_contact            |  120.0 |
-|   15  | ball_illegal_contact_penalty |  -15.0 |
-|   16  | apex_height                  |   80.0 |
-|   17  | log_kinematics               |    1.0 |
-|   18  | ball_xy_force_penalty        |   -2.0 |
-|   19  | track_ball_vel_xy            |    1.0 |
-|   20  | track_ball_pos_xy            |    1.0 |
-|   21  | alternate_foot_bonus         |    0.0 |
-+-------+------------------------------+--------+
++-------+--------------------------------+----------+
+| Index | Name                           |   Weight |
++-------+--------------------------------+----------+
+|     0 | termination_penalty            |   -100.0 |
+|     1 | orientation_penalty            |     -1.0 |
+|     2 | action_rate_l2                 |    -0.01 |
+|     3 | lin_vel_z_l2                   |     -1.5 |
+|     4 | dof_pos_limits                 |     -1.0 |
+|     5 | joint_deviation_hip            |     -0.2 |
+|     6 | joint_deviation_arms           |     -0.1 |
+|     7 | joint_deviation_torso          |     -0.1 |
+|     8 | feet_slide                     |    -0.35 |
+|     9 | one_foot_ground_contact        |      0.5 |
+|    10 | foot_separation                |    -50.0 |
+|    11 | landing_velocity               |     -1.0 |
+|    12 | foot_swing_knee_extend         |      0.0 |
+|    13 | ball_foot_contact              |    120.0 |
+|    14 | ball_illegal_contact_penalty   |    -15.0 |
+|    15 | apex_height                    |     80.0 |
+|    16 | alternate_foot_bonus           |    150.0 |
+|    17 | ball_robot_dist                |     -0.1 |
+|    18 | apex_y                         |      0.0 |
+|    19 | apex_y_outside                 |      0.0 |
++-------+--------------------------------+----------+
 ```
 
 **Transition gate:**
-```
-success rate  - 97% in 100 iterations
-success metrics -
-    - ≥10 legal (scored) contacts per episode
-    - apex_height firing in-band, consistently
-    - ball never triggers ball_on_ground (stays airborne under real gravity)
-    - episodes end on timeout
-```
+
+Watch the robot adjust its stance after a push. Check robot_ball_dist,
+alternation and missed kicks. Test sideways steps and turns separately.
+The artificial floor can still rescue a poor kick.
 
 **Terminations:**
+
 ```
-robot_falls          - torso height < 0.3 m
-time_out              - episode length ≥ 25 s
-robot_out_of_bounds  - robot–ball XY distance > 3 m
-ball_on_ground       - ball center < 0.15 m for delay_s (annealed 2.0 s → 0.2 s)
+robot_falls          Root height below 0.20 m above local ground.
+time_out             25 s or 1,250 policy steps.
+robot_out_of_bounds  Horizontal distance greater than 3 m.
+ball_on_ground       Disabled while the artificial floor is active.
 ```
 
 ---
 
-## Stage 3.2 — Allowing Y-Direction Motion (Y constraint removed)
+## Stage 3.2 — Remove the artificial floor
 
 **Environment:**
-- `pin_y` released (`pin_y=True → False`) — lateral ball motion is now
-  physically free. `pin_x=True` remains; the ball's fore-aft position is
-  still pinned to its spawn anchor.
-- `ball_on_ground` termination now at its final tightened value,
-  `delay_s=0.2 s`.
-- Only one reward weight changes from 3.1: `ball_robot_dist` 0.1 → 0.15.
-  Everything else — including `track_ball_pos_xy` / `track_ball_vel_xy`,
-  already active since 3.1 — carries over unchanged; those terms now have
-  real Y error to actually correct for the first time.
+
+- Set artificial_floor=False. Keep X fixed and Y assisted as in 3.1.
+- Uncomment ball_on_ground. Start with height_offset=1.0 m in reset_ball.
+  This suggested drop reaches about 0.22 m after 0.40 s in ideal gravity.
+  The reset event overrides the scene's nominal ball pose.
+- Change ball_robot_dist to -0.15. Verify the actual first contact phase
+  before adjusting the drop height. The rail does not wait for a hit.
 
 **Rewards:**
+
 ```
-+-----------------------------------------------+
-|              Active Reward Terms               |
-+-------+------------------------------+--------+
-| Index | Name                         | Weight |
-+-------+------------------------------+--------+
-|   0   | termination_penalty          | -100.0 |
-|   1   | orientation_penalty          |   -1.0 |
-|   2   | action_rate_l2               |  -0.01 |
-|   3   | lin_vel_z_l2                 |   -1.5 |
-|   4   | dof_pos_limits               |   -1.0 |
-|   5   | joint_deviation_hip          |   -0.2 |
-|   6   | joint_deviation_arms         |   -0.1 |
-|   7   | joint_deviation_torso        |   -0.1 |
-|   8   | feet_slide                   |  -0.35 |
-|   9   | track_ang_vel_z              |    1.0 |
-|   10  | track_lin_vel_xy             |    1.0 |
-|   11  | ball_robot_dist              |    0.15|
-|   12  | one_foot_ground_contact      |    0.5 |
-|   13  | foot_swing_knee_extend       |    0.0 |
-|   14  | ball_foot_contact            |  120.0 |
-|   15  | ball_illegal_contact_penalty |  -15.0 |
-|   16  | apex_height                  |   80.0 |
-|   17  | log_kinematics               |    1.0 |
-|   18  | ball_xy_force_penalty        |   -2.0 |
-|   19  | track_ball_vel_xy            |    1.0 |
-|   20  | track_ball_pos_xy            |    1.0 |
-|   21  | alternate_foot_bonus         |    0.0 |
-+-------+------------------------------+--------+
++-------+--------------------------------+----------+
+| Index | Name                           |   Weight |
++-------+--------------------------------+----------+
+|     0 | termination_penalty            |   -100.0 |
+|     1 | orientation_penalty            |     -1.0 |
+|     2 | action_rate_l2                 |    -0.01 |
+|     3 | lin_vel_z_l2                   |     -1.5 |
+|     4 | dof_pos_limits                 |     -1.0 |
+|     5 | joint_deviation_hip            |     -0.2 |
+|     6 | joint_deviation_arms           |     -0.1 |
+|     7 | joint_deviation_torso          |     -0.1 |
+|     8 | feet_slide                     |    -0.35 |
+|     9 | one_foot_ground_contact        |      0.5 |
+|    10 | foot_separation                |    -50.0 |
+|    11 | landing_velocity               |     -1.0 |
+|    12 | foot_swing_knee_extend         |      0.0 |
+|    13 | ball_foot_contact              |    120.0 |
+|    14 | ball_illegal_contact_penalty   |    -15.0 |
+|    15 | apex_height                    |     80.0 |
+|    16 | alternate_foot_bonus           |    150.0 |
+|    17 | ball_robot_dist                |    -0.15 |
+|    18 | apex_y                         |      0.0 |
+|    19 | apex_y_outside                 |      0.0 |
++-------+--------------------------------+----------+
 ```
 
 **Transition gate:**
-```
-success rate  - 97% in 100 iterations
-success metrics -
-    - ≥10 legal (scored) contacts per episode
-    - apex_height firing in-band, consistently
-    - ball Y-drift bounded (track_ball_pos_xy / track_ball_vel_xy healthy)
-    - episodes end on timeout, not ball_on_ground
-```
+
+Track the first missed strike separately from later drops. Require
+consecutive launches without floor assistance. Check the ground timer
+on a bounce and verify the robot can recover after a push.
 
 **Terminations:**
+
 ```
-robot_falls          - torso height < 0.3 m
-time_out              - episode length ≥ 25 s
-robot_out_of_bounds  - robot–ball XY distance > 3 m
-ball_on_ground       - ball center < 0.15 m for 0.2 s
+robot_falls          Root height below 0.20 m above local ground.
+time_out             25 s or 1,250 policy steps.
+robot_out_of_bounds  Horizontal distance greater than 3 m.
+ball_on_ground       0.20 s after first z < 0.13 m, even if the ball bounces.
 ```
 
 ---
 
-## Stage 3.3 — Allowing X-Direction Motion (X constraint removed — current result)
+## Stage 3.3 — Release lateral motion
 
 **Environment:**
-- `pin_x` released (`pin_x=True → False`) — the last pinned axis. With
-  `pin_x`, `pin_y`, and the Z floor all off, `constrain_ball_to_z_axis` no
-  longer constrains anything, so the event is disabled entirely: the ball is
-  now fully free 3-DoF, and its per-step position writes stop — which is
-  what re-triggered the PhysX GPU sleep bug (fixed the same way as before,
-  `sleep_threshold=0.0` on the ball's rigid-body properties).
-- Ball spawn tuned closer during this stage's final tuning pass:
-  `distance_offset` 0.65 → 0.55 (`lateral_offset` unchanged at 0.085).
-- All reward weights unchanged from 3.2 — this stage is a pure
-  physics/config change against an already-fixed reward surface.
+
+- Proposed order. Set pin_y=False and retain pin_x=True with
+  follow_robot_x=False. The Y follow flag is now inactive.
+- Enable apex_y and apex_y_outside. The ball must cross near the
+  robot's midline at the top of its flight. No lateral shift is applied.
+- Keep require_commanded_leg=False. Once Y is released, leg_cmd no longer
+  cycles under this configuration. Use alternation to assess foot choice.
 
 **Rewards:**
+
 ```
-+-----------------------------------------------+
-|              Active Reward Terms               |
-+-------+------------------------------+--------+
-| Index | Name                         | Weight |
-+-------+------------------------------+--------+
-|   0   | termination_penalty          | -100.0 |
-|   1   | orientation_penalty          |   -1.0 |
-|   2   | action_rate_l2               |  -0.01 |
-|   3   | lin_vel_z_l2                 |   -1.5 |
-|   4   | dof_pos_limits               |   -1.0 |
-|   5   | joint_deviation_hip          |   -0.2 |
-|   6   | joint_deviation_arms         |   -0.1 |
-|   7   | joint_deviation_torso        |   -0.1 |
-|   8   | feet_slide                   |  -0.35 |
-|   9   | track_ang_vel_z              |    1.0 |
-|   10  | track_lin_vel_xy             |    1.0 |
-|   11  | ball_robot_dist              |    0.15|
-|   12  | one_foot_ground_contact      |    0.5 |
-|   13  | foot_swing_knee_extend       |    0.0 |
-|   14  | ball_foot_contact            |  120.0 |
-|   15  | ball_illegal_contact_penalty |  -15.0 |
-|   16  | apex_height                  |   80.0 |
-|   17  | log_kinematics               |    1.0 |
-|   18  | ball_xy_force_penalty        |   -2.0 |
-|   19  | track_ball_vel_xy            |    1.0 |
-|   20  | track_ball_pos_xy            |    1.0 |
-|   21  | alternate_foot_bonus         |    0.0 |
-+-------+------------------------------+--------+
++-------+--------------------------------+----------+
+| Index | Name                           |   Weight |
++-------+--------------------------------+----------+
+|     0 | termination_penalty            |   -100.0 |
+|     1 | orientation_penalty            |     -1.0 |
+|     2 | action_rate_l2                 |    -0.01 |
+|     3 | lin_vel_z_l2                   |     -1.5 |
+|     4 | dof_pos_limits                 |     -1.0 |
+|     5 | joint_deviation_hip            |     -0.2 |
+|     6 | joint_deviation_arms           |     -0.1 |
+|     7 | joint_deviation_torso          |     -0.1 |
+|     8 | feet_slide                     |    -0.35 |
+|     9 | one_foot_ground_contact        |      0.5 |
+|    10 | foot_separation                |    -50.0 |
+|    11 | landing_velocity               |     -1.0 |
+|    12 | foot_swing_knee_extend         |      0.0 |
+|    13 | ball_foot_contact              |    120.0 |
+|    14 | ball_illegal_contact_penalty   |    -15.0 |
+|    15 | apex_height                    |     80.0 |
+|    16 | alternate_foot_bonus           |    150.0 |
+|    17 | ball_robot_dist                |    -0.15 |
+|    18 | apex_y                         |     50.0 |
+|    19 | apex_y_outside                 |  -1000.0 |
++-------+--------------------------------+----------+
 ```
 
-**Transition gate** *(showcase target for this stage, not a hand-off to a
-further-released rung — this is the current end state)*:
-```
-success rate  - 97% in 100 iterations
-success metrics -
-    - ≥10 legal (scored) contacts per episode
-    - apex_height firing in-band, consistently
-    - ball XY drift bounded on both axes (fully free ball)
-    - episodes sustain to timeout (~25 s), not ball_on_ground
-```
+**Transition gate:**
+
+Compare apex_abs_y_m, alternate_foot_fraction and left/right counts.
+Review centre crossings followed by actual opposite-foot contacts.
+A centred apex alone does not establish a successful transfer.
 
 **Terminations:**
+
 ```
-robot_falls          - torso height < 0.3 m
-time_out              - episode length ≥ 25 s
-robot_out_of_bounds  - robot–ball XY distance > 3 m
-ball_on_ground       - ball center < 0.15 m for 0.2 s
+robot_falls          Root height below 0.20 m above local ground.
+time_out             25 s or 1,250 policy steps.
+robot_out_of_bounds  Horizontal distance greater than 3 m.
+ball_on_ground       0.20 s after first z < 0.13 m, even if the ball bounces.
 ```
 
 ---
 
-## Superseded designs (kept for the record)
+## Stage 3.4 — Release the ball completely
 
-- **Reduced-gravity "balloon ball" ladder.** A five-rung schedule scaling
-  effective gravity (`g_eff = k·9.81`, `k ∈ {0.14 … 1.0}`) was fully designed
-  and debugged for Stage 3 — including fixing a frame bug where the
-  compensating force was applied in the ball's local frame and post-kick spin
-  bent "up" sideways. It was superseded by the simpler rail-release sequence
-  above, which reached full gravity without intermediate physics rungs. The
-  helper (`ball_gravity_scale`) remains in `kick_events.py`, unused.
-- **Auto-gated 7-stage curriculum.** An earlier design advanced stages
-  automatically on rolling success rates. Replaced by manual, per-stage config
-  edits + fresh runs: with reward surfaces changing between stages, automatic
-  advancement mid-run would have resumed optimizer state across surface
-  changes — exactly the failure mode the fresh-lineage rule exists to prevent.
-  The dead module (`kick_curriculums.py`) has been deleted; it's in git history.
+**Environment:**
 
-## Next rungs (designed, not yet trained)
+- Proposed order. Set pin_x=False as well. With both pins and the
+  artificial floor disabled, comment out the whole constrain_ball event.
+- Keep drop termination, the contact and apex rewards, alternation and
+  the distance penalty. No horizontal velocity or position tracker runs.
+- The starting side is still sampled at reset. Subsequent flight is free.
 
-- **3.4 — spatial generalization.** Randomize `distance_offset` ∈ [0.55, 0.75]
-  and **signed** `lateral_offset` ∈ [−0.085, +0.085] in `reset_ball_state`, so
-  the ball lands on the robot's left half the time. Leg choice then falls out
-  of spawn geometry for free — no reward-side alternation mask needed — and
-  the run doubles as the memorization-vs-generalization test.
-- **3.5 — alternation.** Only after 3.4 holds: `alternate_foot_bonus`
-  (already wired, weight 0.0) turned on small (~5.0 vs. contact's 120.0) to
-  nudge alternation without making single-foot play unrewarding.
-- **3.6 — hardware-facing regularization**, as an isolated run before DR:
-  `joint_torques_l2`, `dof_acc_l2`, raised `action_rate_l2`, and a base
-  position tether (currently only *velocity* drift is penalized).
-- **Stage 4 — domain randomization**, in order: ball mass ±15% / restitution /
-  ground friction → actuator stiffness/damping → observation noise
-  (`enable_corruption=True`, excluding `swing_phase`) + action-delay queue →
-  base pushes.
+**Rewards:**
+
+```
++-------+--------------------------------+----------+
+| Index | Name                           |   Weight |
++-------+--------------------------------+----------+
+|     0 | termination_penalty            |   -100.0 |
+|     1 | orientation_penalty            |     -1.0 |
+|     2 | action_rate_l2                 |    -0.01 |
+|     3 | lin_vel_z_l2                   |     -1.5 |
+|     4 | dof_pos_limits                 |     -1.0 |
+|     5 | joint_deviation_hip            |     -0.2 |
+|     6 | joint_deviation_arms           |     -0.1 |
+|     7 | joint_deviation_torso          |     -0.1 |
+|     8 | feet_slide                     |    -0.35 |
+|     9 | one_foot_ground_contact        |      0.5 |
+|    10 | foot_separation                |    -50.0 |
+|    11 | landing_velocity               |     -1.0 |
+|    12 | foot_swing_knee_extend         |      0.0 |
+|    13 | ball_foot_contact              |    120.0 |
+|    14 | ball_illegal_contact_penalty   |    -15.0 |
+|    15 | apex_height                    |     80.0 |
+|    16 | alternate_foot_bonus           |    150.0 |
+|    17 | ball_robot_dist                |    -0.15 |
+|    18 | apex_y                         |     50.0 |
+|    19 | apex_y_outside                 |  -1000.0 |
++-------+--------------------------------+----------+
+```
+
+**Transition gate:**
+
+Report full 25 s rallies, first-drop time, valid kicks per episode,
+longest alternating streak and terminations across fixed seeds. Include
+failed trials. Review both starting sides without any rail assistance.
+
+**Terminations:**
+
+```
+robot_falls          Root height below 0.20 m above local ground.
+time_out             25 s or 1,250 policy steps.
+robot_out_of_bounds  Horizontal distance greater than 3 m.
+ball_on_ground       0.20 s after first z < 0.13 m, even if the ball bounces.
+```
 
 ---
 
-*A note on precision:* the per-stage reward weights above are traced exactly
-from `kick_env_cfg.py`'s inline history comments. The transition-gate
-**numeric thresholds** for the 3.1/3.2/3.3 split are a reasonable
-reconstruction from a single merged "Stage 3" gate in the project's earlier
-planning notes (which predate the 3.1/3.2/3.3 sub-staging) — treat the gate
-*criteria* as accurate and the exact split points as approximate. Separately,
-the `apex_height_reward` band in the current code (`apex_min=1.2,
-apex_max=2.8`) does not match the project's locked target band (0.8–1.6 m);
-this is a known open item, not resolved by this document.
+## Stage 4 — Vary ball radius and test robustness
+
+**Environment:**
+
+- Proposed extension. Keep the free-ball settings. Uncomment ball_radius
+  in prestartup AND set replicate_physics=False on the scene.
+- Radius is sampled once per environment in [0.11, 0.12] m. Check the
+  collider, rendered sphere and height threshold on several environments.
+- Decide separately whether to retain robot-only gravity tilt. The Stage 1
+  file leaves it active and no stage number switches it off automatically.
+- Detection status is a placeholder. Keep it commented until an estimator
+  updates validity and age. Adding it changes policy input width.
+
+**Rewards:**
+
+```
++-------+--------------------------------+----------+
+| Index | Name                           |   Weight |
++-------+--------------------------------+----------+
+|     0 | termination_penalty            |   -100.0 |
+|     1 | orientation_penalty            |     -1.0 |
+|     2 | action_rate_l2                 |    -0.01 |
+|     3 | lin_vel_z_l2                   |     -1.5 |
+|     4 | dof_pos_limits                 |     -1.0 |
+|     5 | joint_deviation_hip            |     -0.2 |
+|     6 | joint_deviation_arms           |     -0.1 |
+|     7 | joint_deviation_torso          |     -0.1 |
+|     8 | feet_slide                     |    -0.35 |
+|     9 | one_foot_ground_contact        |      0.5 |
+|    10 | foot_separation                |    -50.0 |
+|    11 | landing_velocity               |     -1.0 |
+|    12 | foot_swing_knee_extend         |      0.0 |
+|    13 | ball_foot_contact              |    120.0 |
+|    14 | ball_illegal_contact_penalty   |    -15.0 |
+|    15 | apex_height                    |     80.0 |
+|    16 | alternate_foot_bonus           |    150.0 |
+|    17 | ball_robot_dist                |    -0.15 |
+|    18 | apex_y                         |     50.0 |
+|    19 | apex_y_outside                 |  -1000.0 |
++-------+--------------------------------+----------+
+```
+
+**Transition gate:**
+
+Compare the same evaluation seeds at fixed and randomized radii.
+Report outcomes by radius and starting side, simulator memory and
+steps per second. Camera-based tracking and hardware trials are separate
+experiments. This is the final review, with no automatic promotion.
+
+**Terminations:**
+
+```
+robot_falls          Root height below 0.20 m above local ground.
+time_out             25 s or 1,250 policy steps.
+robot_out_of_bounds  Horizontal distance greater than 3 m.
+ball_on_ground       0.20 s after first z < radius + 0.01 m, even on a bounce.
+```

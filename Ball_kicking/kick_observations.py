@@ -1,46 +1,81 @@
-from __future__ import annotations
-
-import math
 import torch
-from typing import TYPE_CHECKING
-
-import isaaclab.utils.math as math_utils
-from isaaclab.assets import Articulation
-from isaaclab.assets import RigidObject
+from isaaclab.envs import ManagerBasedRLEnv
 from isaaclab.managers import SceneEntityCfg
+from isaaclab.assets import Articulation, RigidObject
 
-from . import kick_swing
+def quat_apply_inverse(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    q_xyz = q[..., 1:]
+    t = 2.0 * torch.linalg.cross(q_xyz, v, dim=-1)
+    return v - q[..., :1] * t + torch.linalg.cross(q_xyz, t, dim=-1)
 
-if TYPE_CHECKING:
-    from isaaclab.envs import ManagerBasedRLEnv
+def base_linear_velocity(
+    env: ManagerBasedRLEnv,
+    robot_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    robot: Articulation = env.scene[robot_cfg.name]
+    return quat_apply_inverse(robot.data.root_quat_w, robot.data.root_link_lin_vel_w)
 
+def base_angular_velocity(
+    env: ManagerBasedRLEnv,
+    robot_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    robot: Articulation = env.scene[robot_cfg.name]
+    return quat_apply_inverse(robot.data.root_quat_w, robot.data.root_ang_vel_w)
+
+def projected_gravity(
+    env: ManagerBasedRLEnv,
+    robot_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    robot: Articulation = env.scene[robot_cfg.name]
+    gravity = env.effective_gravity if hasattr(env, "effective_gravity") else robot.data.GRAVITY_VEC_W
+    return quat_apply_inverse(robot.data.root_quat_w, gravity.expand_as(robot.data.root_pos_w))
+
+def joint_position_rel(
+    env: ManagerBasedRLEnv,
+    robot_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    robot: Articulation = env.scene[robot_cfg.name]
+    return robot.data.joint_pos - robot.data.default_joint_pos
+
+def joint_velocity(
+    env: ManagerBasedRLEnv,
+    robot_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    robot: Articulation = env.scene[robot_cfg.name]
+    return robot.data.joint_vel
+
+def last_action(env: ManagerBasedRLEnv) -> torch.Tensor:
+    return env.action_manager.action
 
 def ball_position_in_robot_frame(
     env: ManagerBasedRLEnv,
     ball_cfg: SceneEntityCfg = SceneEntityCfg("ball"),
     robot_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    noise_ratio: float = 0.0,
 ) -> torch.Tensor:
-    """Ball position expressed in the robot's base frame."""
     ball: RigidObject = env.scene[ball_cfg.name]
     robot: Articulation = env.scene[robot_cfg.name]
-    rel_pos_w = ball.data.root_pos_w - robot.data.root_pos_w
-    rel_pos_b = math_utils.quat_apply_inverse(robot.data.root_quat_w, rel_pos_w)
-    return rel_pos_b
 
+    rel_pos_w = ball.data.root_pos_w - robot.data.root_pos_w
+    rel_pos_b = quat_apply_inverse(robot.data.root_quat_w, rel_pos_w)
+
+    if noise_ratio > 0.0:
+        distance = torch.linalg.vector_norm(rel_pos_b, dim=-1, keepdim=True)
+        noise = torch.empty_like(rel_pos_b).uniform_(-noise_ratio, noise_ratio)
+        rel_pos_b = rel_pos_b + noise * distance
+
+    return rel_pos_b
 
 def ball_linear_velocity_in_robot_frame(
     env: ManagerBasedRLEnv,
     ball_cfg: SceneEntityCfg = SceneEntityCfg("ball"),
     robot_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
 ) -> torch.Tensor:
-    """Ball linear velocity expressed in the robot's base frame."""
     ball: RigidObject = env.scene[ball_cfg.name]
     robot: Articulation = env.scene[robot_cfg.name]
-    ball_lin_vel_b = math_utils.quat_apply_inverse(
-        robot.data.root_quat_w, ball.data.root_lin_vel_w
-    )
-    return ball_lin_vel_b
 
+    rel_vel_w = ball.data.root_lin_vel_w - robot.data.root_link_lin_vel_w
+    return quat_apply_inverse(robot.data.root_quat_w, rel_vel_w)
 
 def feet_position_in_robot_frame(
     env: ManagerBasedRLEnv,
@@ -50,51 +85,37 @@ def feet_position_in_robot_frame(
         preserve_order=True,
     ),
 ) -> torch.Tensor:
-    """Ankle positions in base frame."""
     robot: Articulation = env.scene[robot_cfg.name]
+
+    if isinstance(robot_cfg.body_ids, slice) and robot_cfg.body_names:
+        robot_cfg.resolve(env.scene)
     feet_pos_w = robot.data.body_pos_w[:, robot_cfg.body_ids, :]
-    root_quat = robot.data.root_quat_w.unsqueeze(1).expand(-1, feet_pos_w.shape[1], -1)
     rel_pos_w = feet_pos_w - robot.data.root_pos_w.unsqueeze(1)
-    feet_pos_b = math_utils.quat_apply_inverse(
-        root_quat.reshape(-1, 4),
-        rel_pos_w.reshape(-1, 3),
-    ).reshape(env.num_envs, -1)
-    return feet_pos_b
+    root_quat = robot.data.root_quat_w.unsqueeze(1)
 
-
-def knees_position_in_robot_frame(
-    env: ManagerBasedRLEnv,
-    robot_cfg: SceneEntityCfg = SceneEntityCfg(
-        "robot",
-        body_names=["left_knee_link", "right_knee_link"],
-        preserve_order=True,
-    ),
-) -> torch.Tensor:
-    """Knee positions in base frame."""
-    robot: Articulation = env.scene[robot_cfg.name]
-    knee_pos_w = robot.data.body_pos_w[:, robot_cfg.body_ids, :]
-    root_quat = robot.data.root_quat_w.unsqueeze(1).expand(-1, knee_pos_w.shape[1], -1)
-    rel_pos_w = knee_pos_w - robot.data.root_pos_w.unsqueeze(1)
-    knee_pos_b = math_utils.quat_apply_inverse(
-        root_quat.reshape(-1, 4),
-        rel_pos_w.reshape(-1, 3),
-    ).reshape(env.num_envs, -1)
-    return knee_pos_b
-
+    return quat_apply_inverse(root_quat, rel_pos_w).flatten(1)
 
 def swing_phase(
     env: ManagerBasedRLEnv,
-    theta_max_deg: float = 60.0,
-    swing_time: float = 0.8,
-    period: float = 0.8,
+    period: float = 0.6,
+    enabled: bool = True,
 ) -> torch.Tensor:
-    """Normalized swing phase variable."""
-    theta = kick_swing.swing_theta(env, theta_max_deg, swing_time, period)
-    return torch.stack([torch.sin(theta), torch.cos(theta)], dim=-1)
+    if not enabled:
+        return torch.zeros((env.num_envs, 1), device=env.device)
 
+    steps_per_cycle = round(period / env.step_dt)
+    phase = torch.remainder(env.episode_length_buf, steps_per_cycle)
+    return (phase.float() / steps_per_cycle).unsqueeze(1)
 
 def last_contact_foot(env: ManagerBasedRLEnv) -> torch.Tensor:
-    """One-hot of the last foot to contact the ball."""
     if not hasattr(env, "last_contact_foot"):
-        return torch.zeros((env.num_envs, 2), device=env.device, dtype=torch.float32)
-    return env.last_contact_foot.clone()
+        env.last_contact_foot = torch.zeros((env.num_envs, 2), device=env.device)
+
+    return env.last_contact_foot
+
+def ball_detection_status(env: ManagerBasedRLEnv) -> torch.Tensor:
+    if not hasattr(env, "ball_detection_status"):
+        env.ball_detection_status = torch.zeros((env.num_envs, 2), device=env.device)
+        env.ball_detection_status[:, 0] = 1.0
+
+    return env.ball_detection_status
