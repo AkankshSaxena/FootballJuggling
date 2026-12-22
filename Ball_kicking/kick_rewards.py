@@ -125,6 +125,33 @@ def joint_deviation_l1(
     return (data.joint_pos[:, asset_cfg.joint_ids]
             - data.default_joint_pos[:, asset_cfg.joint_ids]).abs().sum(-1)
 
+def base_drift_penalty(
+    env: ManagerBasedRLEnv,
+    window_s: float,
+    xy_deadband_m: float,
+    yaw_deadband_deg: float,
+) -> torch.Tensor:
+    steps = round(window_s / env.step_dt)
+    data = env.scene["robot"].data
+    forward, _ = _axes(data.root_quat_w)
+    pose = torch.cat((data.root_pos_w[:, :2], forward), dim=1)
+    if not hasattr(env, "_drift_history"):
+        env._drift_history = pose.new_zeros((steps, env.num_envs, 4))
+        env._drift_samples = torch.zeros_like(env.episode_length_buf)
+
+    previous = env._drift_history[env.common_step_counter % steps]
+    ready = env._drift_samples >= steps
+    distance = (pose[:, :2] - previous[:, :2]).norm(dim=1)
+    dot = (forward * previous[:, 2:]).sum(dim=1)
+    cross = previous[:, 2] * forward[:, 1] - previous[:, 3] * forward[:, 0]
+    yaw = torch.atan2(cross.abs(), dot)
+    previous.copy_(pose)
+    env._drift_samples.add_(1)
+    _event_means(env, "drift", ready, base_drift_m=distance, base_drift_deg=yaw.rad2deg())
+    cost = (distance - xy_deadband_m).relu().square()
+    cost += (yaw - math.radians(yaw_deadband_deg)).relu().square()
+    return cost * ready
+
 def feet_slide(
     env: ManagerBasedRLEnv,
     force_threshold: float = 1.0,
@@ -275,6 +302,9 @@ def ball_foot_contact_reward(
 ) -> torch.Tensor:
     if getattr(env, "_kick_step", None) == env.common_step_counter:
         return env._kick_valid.float()
+    if getattr(env, "_illegal_step", None) != env.common_step_counter:
+        raise RuntimeError("Enable ball_illegal_contact_penalty before ball_foot_contact")
+    illegal = env._illegal_ball_contact
     ball = env.scene["ball"].data
     vz = ball.root_lin_vel_w[:, 2]
     left_force = _filtered_contact_force_mag(env, left_sensor_cfg)
@@ -314,10 +344,18 @@ def ball_foot_contact_reward(
     env.left_kick_count += (valid & left).float()
     env.right_kick_count += (valid & right).float()
     env.correct_leg_kick_count += (valid & correct).float()
-
-    pending = env._apex_pending & (env.contact_count > 0)
+    
+    if hasattr(env, "phase_off"):
+        _log(env, phase_off_fraction=env.phase_off.float().mean())
+        for name, group in (("phase_on", ~env.phase_off), ("phase_off", env.phase_off)):
+            _event_means(env, name, group, **{name + "_kicks_per_s": valid.float() / env.step_dt})
+            _event_means(env, name + "_ends", group & env.reset_buf.bool(), **{name + "_episode_steps": env.episode_length_buf.float()})
+    pending = env._apex_pending & (env.episode_length_buf > 1) & (env.contact_count > 0)
+    blocked = (pending | valid) & illegal
+    pending = pending & ~illegal
     env._kick_apex = pending & (env.ball_prev_vel_z > 0) & (vz <= 0)
-    env._apex_pending = valid | (pending & ~env._kick_apex)
+    env._apex_pending = (valid & ~illegal) | (pending & ~env._kick_apex)
+    _log(env, blocked_apex_count=blocked.float().sum())
     env.ball_prev_vel_z = vz.clone()
     env._kick_valid = valid
     _log_kinematics(env)
@@ -360,11 +398,18 @@ def ball_illegal_contact_penalty(
     force_threshold: float = 0.1,
 ) -> torch.Tensor:
     illegal = torch.zeros(env.num_envs, device=env.device, dtype=torch.bool)
+    wrist = torch.zeros_like(illegal)
     for cfg in illegal_sensor_cfgs:
         force = _filtered_contact_force_mag(env, cfg)
-        illegal |= force > force_threshold
+        hit = force > force_threshold
+        illegal |= hit
+        if "_wrist_" in cfg.name:
+            wrist |= hit
         _log(env, **{"illegal_force_" + cfg.name: force.amax()})
-    _log(env, illegal_contact_fraction=illegal.float().mean())
+    env._illegal_ball_contact = illegal
+    env._illegal_step = env.common_step_counter
+    _log(env, illegal_contact_fraction=illegal.float().mean(),
+         wrist_contact_fraction=wrist.float().mean())
     return illegal.float()
 
 def apex_height_reward(

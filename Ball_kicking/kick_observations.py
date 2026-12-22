@@ -75,7 +75,9 @@ def ball_linear_velocity_in_robot_frame(
     robot: Articulation = env.scene[robot_cfg.name]
 
     rel_vel_w = ball.data.root_lin_vel_w - robot.data.root_link_lin_vel_w
+    rel_vel_w[:, :2] = 0.0
     return quat_apply_inverse(robot.data.root_quat_w, rel_vel_w)
+    # return torch.zeros((env.num_envs, 3), device=env.device)
 
 def feet_position_in_robot_frame(
     env: ManagerBasedRLEnv,
@@ -99,12 +101,15 @@ def swing_phase(
     env: ManagerBasedRLEnv,
     period: float = 0.6,
     enabled: bool = True,
+    use_episode_mask: bool = False,
 ) -> torch.Tensor:
     if not enabled:
         return torch.zeros((env.num_envs, 1), device=env.device)
 
     steps_per_cycle = round(period / env.step_dt)
     phase = torch.remainder(env.episode_length_buf, steps_per_cycle)
+    if use_episode_mask and hasattr(env, "phase_off"):
+        phase = phase.masked_fill(env.phase_off, 0)
     return (phase.float() / steps_per_cycle).unsqueeze(1)
 
 def last_contact_foot(env: ManagerBasedRLEnv) -> torch.Tensor:

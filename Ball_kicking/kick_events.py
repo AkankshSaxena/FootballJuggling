@@ -222,12 +222,22 @@ def reset_gravity_tilt(
     correction[:, 2] += 1.0
 
     forces = 9.81 * env.robot_link_masses[env_ids].unsqueeze(-1) * correction.unsqueeze(1)
-    robot.set_external_force_and_torque(forces, torch.zeros_like(forces), env_ids=env_ids, is_global=True)
+    robot.permanent_wrench_composer.set_forces_and_torques(forces, torch.zeros_like(forces), env_ids=env_ids, is_global=True)
 
 def reset_episode_buffers(
     env: ManagerBasedRLEnv,
     env_ids,
+    phase_off_probability: float = 0.0,
 ):
+    if not 0.0 <= phase_off_probability <= 1.0:
+        raise ValueError("phase_off_probability must be in [0, 1]")
+    if not hasattr(env, "phase_off"):
+        env.phase_off = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+    if phase_off_probability in (0.0, 1.0):
+        env.phase_off[env_ids] = bool(phase_off_probability)
+    else:
+        env.phase_off[env_ids] = torch.rand(len(env_ids), device=env.device) < phase_off_probability
+
     if not hasattr(env, "initial_leg"):
         env.initial_leg = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
         env.leg_cmd = torch.zeros_like(env.initial_leg)
@@ -240,7 +250,7 @@ def reset_episode_buffers(
         "ball_prev_vel_z", "max_ball_vel_z", "last_contact_foot",
         "contact_count", "prev_contact_count", "left_kick_count",
         "right_kick_count", "correct_leg_kick_count",
-        "single_foot_kick_count", "prev_ball_contact",
+        "single_foot_kick_count", "prev_ball_contact", "_drift_samples",
     ):
         if hasattr(env, name):
             getattr(env, name)[env_ids] = 0
